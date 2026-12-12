@@ -169,8 +169,8 @@ const FRAG_SHIRT=`
   if(vRest.y>uQ.x)discard;
   diffuseColor.rgb=uA;float ax=abs(vRest.x);
   if(uP.z>0.5&&uP.z<1.5&&ax<0.21){float st=step(0.5,fract(vRest.x*7.5+0.25));diffuseColor.rgb=mix(uA,uB,st);}
-  if(uP.z>1.5){if(vRest.y>uQ.y-0.085&&ax>0.075)diffuseColor.rgb=uB;
-    if(ax>0.15&&ax<0.185&&vRest.y<uQ.y-0.2)diffuseColor.rgb=uB;}
+  if(uP.z>1.5&&vRest.y>uQ.y-0.085&&ax>0.075)diffuseColor.rgb=uB;
+  if(ax>0.15&&ax<0.185&&vRest.y<uQ.y-0.2)diffuseColor.rgb=uB;
   if(ax>uP.x||vRest.y>uP.y)diffuseColor.rgb=uB;
   if(vRestN.z>0.3&&distance(vRest.xy,vec2(0.075,uQ.y-0.2))<0.026)diffuseColor.rgb=uC;
   if(vRestN.z<-0.25&&vRest.z<0.03){vec2 q=vec2((0.125-vRest.x)/0.25,(vRest.y-uP.w)/0.25);
@@ -242,12 +242,18 @@ function crowdTick(time){if(!CROWD)return;const sn=time<cheerUntil?'cheer':'clap
 /* ---------------- uniformes ---------------- */
 const lum=c=>{const k=new THREE.Color(c);return 0.299*k.r+0.587*k.g+0.114*k.b;};
 let kits={kicker:{primaria:'#2563eb',secundaria:'#ffffff',terciaria:'#1e3a5f'},keeper:{primaria:'#22aa22',secundaria:'#ffcc00',terciaria:'#111111'}};
+const cdist=(a,b)=>{const x=new THREE.Color(a),y=new THREE.Color(b);return Math.hypot(x.r-y.r,x.g-y.g,x.b-y.b);};
+function kitOf(c,long){
+  // camisa = primária; detalhes e meião = secundária; calção = terciária (ou secundária, se a terciária for igual à primária)
+  const shirt=c.primaria,trim=cdist(c.secundaria,shirt)>0.25?c.secundaria:(lum(shirt)>0.5?'#15181d':'#ffffff');
+  const shorts=cdist(c.terciaria,shirt)>0.25?c.terciaria:trim;
+  const num=cdist(trim,shirt)>0.5?trim:(lum(shirt)>0.6?'#15181d':'#ffffff');
+  return {shirt,trim,shorts,socks:trim,num,stripes:false,long:!!long};
+}
 function applyKits(){
-  if(!kicker)return;const a=kits.kicker,g=kits.keeper;
-  wear(kicker,{shirt:a.primaria,trim:a.secundaria,shorts:a.terciaria,socks:a.secundaria,num:lum(a.primaria)>0.6?'#15181d':'#ffffff',stripes:false});
-  const dark=lum(g.primaria)<0.2;
-  wear(keeper,{shirt:g.primaria,trim:dark?g.secundaria:'#15181d',shorts:g.terciaria,socks:g.primaria,num:dark?'#ffffff':'#15181d',long:true});
-  keeper.body.userData.U.uQ.value.set(0,0,0,0);const gc=new THREE.Color(g.secundaria);keeper.body.userData.U.uQ.value.set(gc.r,gc.g,gc.b,0);
+  if(!kicker)return;
+  wear(kicker,kitOf(kits.kicker,false));wear(keeper,kitOf(kits.keeper,true));
+  keeper.body.userData.U.uQ.value.set(0.95,0.95,0.92,0);
 }
 api.setKits=function(k,g){
   const f=(o,d)=>({primaria:(o&&o.primaria)||d.primaria,secundaria:(o&&o.secundaria)||d.secundaria,terciaria:(o&&o.terciaria)||d.terciaria});
@@ -331,7 +337,7 @@ function px(x,y){_v.set(x,y,0).project(camera);return [( _v.x+1)/2*canvas.client
 api.goalRect=function(){camera.position.set(CAM0.x,CAM0.y,CAM0.z);camera.lookAt(LOOK0);camera.updateMatrixWorld();
   const a=px(-GW,GH),b=px(GW,0);return {left:a[0],top:a[1],width:b[0]-a[0],height:b[1]-a[1]};};
 function resize(){const w=canvas.clientWidth,h=canvas.clientHeight;if(!w||!h)return;renderer.setSize(w,h,false);camera.aspect=w/h;
-  const need=2*Math.atan(5.3/20);camera.fov=clamp(2*Math.atan(Math.tan(need/2)/camera.aspect)*180/Math.PI,16,70);camera.updateProjectionMatrix();
+  const need=2*Math.atan(5.3/20);camera.fov=clamp(2*Math.atan(Math.tan(need/2)/camera.aspect)*180/Math.PI,24,70);camera.updateProjectionMatrix();
   if(opts.onLayout)opts.onLayout(api.goalRect());}
 if(window.ResizeObserver)new ResizeObserver(resize).observe(canvas);else addEventListener('resize',resize);
 resize();
