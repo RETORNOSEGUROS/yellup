@@ -1007,6 +1007,7 @@
   <script src="https://www.gstatic.com/firebasejs/9.22.2/firebase-app-compat.js"></script>
   <script src="https://www.gstatic.com/firebasejs/9.22.2/firebase-auth-compat.js"></script>
   <script src="https://www.gstatic.com/firebasejs/9.22.2/firebase-firestore-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/9.22.2/firebase-functions-compat.js"></script>
   <!-- Arena 3D -->
   <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/loaders/GLTFLoader.js"></script>
@@ -1057,6 +1058,11 @@
     if (!firebase.apps.length) firebase.initializeApp(firebaseConfig);
     var db = firebase.firestore();
     var auth = firebase.auth();
+    // 🔒 Tudo que altera a partida passa pelo servidor (Cloud Functions). Esta página só LÊ o Firestore.
+    var fns = firebase.functions();
+    function chamar(nome, dados) {
+      return fns.httpsCallable(nome)(dados || {}).then(function(r) { return r.data; });
+    }
     auth.setPersistence(firebase.auth.Auth.Persistence.LOCAL).catch(function(e) { console.error(e); });
 
     // ============================================================
@@ -1117,6 +1123,9 @@
     // ============================================================
     // REAL-TIME LISTENER
     // ============================================================
+    var rodadasVistas = null;   // quantas rodadas esta tela já mostrou
+    var timeoutPedidoEm = 0;
+
     function escutarPartida() {
       unsubMatch = db.collection('penaltis').doc(matchId).onSnapshot(function(snap) {
         if (!snap.exists) {
@@ -1128,43 +1137,63 @@
         matchData = snap.data();
         myRole = matchData.jogador1 && matchData.jogador1.uid === currentUser.uid ? 'jogador1' : 'jogador2';
 
-        if (matchData.status === 'finalizado') {
-          clearInterval(matchTimerInterval);
-          renderFinished();
+        // Rodada nova resolvida pelo servidor → mostra a cobrança antes de atualizar placar/tela
+        var total = (matchData.rodadas || []).length;
+        if (rodadasVistas === null) rodadasVistas = total;
+        if (total > rodadasVistas) {
+          rodadasVistas = total;
+          apresentarRodada(matchData.rodadas[total - 1]);
           return;
         }
-
-        // ALWAYS render first - never let timer code block rendering
-        renderScoreboard();
-        renderTracker();
-        renderRound();
-        // Re-apply team colors AFTER renderRound (which calls resetPlayers)
-        safeApplyTeamColors();
-
-        // Then handle timer (wrapped in try-catch so it never blocks the game)
-        try {
-          if (!isTreino) { // Treino não tem timer
-            startMatchTimer();
-            if (matchData.criadoEm && matchData.criadoEm.toDate) {
-              var startTime = matchData.criadoEm.toDate().getTime();
-              var elapsed = Date.now() - startTime;
-              if (elapsed >= MATCH_TIMEOUT_MS && matchData.status === 'em_andamento') {
-                handleTimeout();
-              }
-            }
-          }
-        } catch (timerErr) {
-          console.warn('Timer check skipped (timestamp pending):', timerErr);
-        }
+        if (isProcessing) return; // cobrança em exibição: a tela é redesenhada quando ela termina
+        desenharEstado();
+      }, function(err) {
+        console.error('Partida:', err);
+        showToast('❌ Sem conexão com a partida');
       });
+    }
+
+    function inicioPartidaMs() {
+      var t = matchData && (matchData.iniciadoEm || matchData.criadoEm);
+      return t && t.toDate ? t.toDate().getTime() : 0;
+    }
+
+    function desenharEstado() {
+      if (!matchData) return;
+      if (matchData.status === 'finalizado') {
+        clearInterval(matchTimerInterval);
+        pararRelogios();
+        renderFinished();
+        return;
+      }
+
+      // ALWAYS render first - never let timer code block rendering
+      renderScoreboard();
+      renderTracker();
+      renderRound();
+      // Re-apply team colors AFTER renderRound (which calls resetPlayers)
+      safeApplyTeamColors();
+
+      // Then handle timer (wrapped in try-catch so it never blocks the game)
+      try {
+        if (!isTreino) { // Treino não tem timer
+          startMatchTimer();
+          var inicio = inicioPartidaMs();
+          if (inicio && Date.now() - inicio >= MATCH_TIMEOUT_MS && matchData.status === 'em_andamento') {
+            handleTimeout();
+          }
+        }
+      } catch (timerErr) {
+        console.warn('Timer check skipped (timestamp pending):', timerErr);
+      }
     }
 
     function startMatchTimer() {
       if (matchTimerInterval) return;
       matchTimerInterval = setInterval(function() {
         try {
-          if (!matchData || !matchData.criadoEm || !matchData.criadoEm.toDate) return;
-          var startTime = matchData.criadoEm.toDate().getTime();
+          var startTime = inicioPartidaMs();
+          if (!startTime) return;
           var elapsed = Date.now() - startTime;
           var remaining = Math.max(0, MATCH_TIMEOUT_MS - elapsed);
           var min = Math.floor(remaining / 60000);
@@ -1186,76 +1215,36 @@
       }, 1000);
     }
 
+    // O servidor confere se os 10 minutos passaram mesmo e paga quem tiver de receber
     async function handleTimeout() {
-      if (isProcessing) return;
-      isProcessing = true;
+      if (Date.now() - timeoutPedidoEm < 15000) return;
+      timeoutPedidoEm = Date.now();
       try {
-        var docSnap = await db.collection('penaltis').doc(matchId).get();
-        var d = docSnap.data();
-        if (d.status === 'finalizado') return; // already handled
-
-        var p1score = d.placar ? (d.placar.jogador1 || 0) : 0;
-        var p2score = d.placar ? (d.placar.jogador2 || 0) : 0;
-        var reembolso = d.valorAposta || 2; // taxa paga
-        var premioSistema = d.premioSistema || 4; // prêmio do sistema
-
-        // 🤖 Treino: sem créditos
-        if (d.tipo === 'treino') {
-          await db.collection('penaltis').doc(matchId).update({ status: 'finalizado', vencedor: 'empate_timeout' });
-        } else if (p1score === p2score) {
-          // Empate → reembolso da taxa para ambos
-          await db.collection('usuarios').doc(currentUser.uid).update({ creditos: firebase.firestore.FieldValue.increment(reembolso) });
-          await db.collection('usuarios').doc(currentUser.uid).collection('extrato').doc().set({ tipo: 'entrada', valor: reembolso, descricao: 'Pênaltis: empate por tempo (reembolso taxa)', data: firebase.firestore.FieldValue.serverTimestamp() });
-          var outroUid = myRole === 'jogador1' ? d.jogador2.uid : d.jogador1.uid;
-          await db.collection('penaltis').doc(matchId).update({ status: 'finalizado', vencedor: 'empate_timeout', creditoPendente: { uid: outroUid, valor: reembolso, tipo: 'reembolso' } });
-        } else {
-          // Quem está na frente vence → prêmio do SISTEMA
-          var vencedorUid = p1score > p2score ? d.jogador1.uid : d.jogador2.uid;
-          if (vencedorUid === currentUser.uid) {
-            await db.collection('usuarios').doc(currentUser.uid).update({ creditos: firebase.firestore.FieldValue.increment(premioSistema) });
-            await db.collection('usuarios').doc(currentUser.uid).collection('extrato').doc().set({ tipo: 'entrada', valor: premioSistema, descricao: 'Pênaltis: prêmio Yellup por tempo (+' + premioSistema + ')', data: firebase.firestore.FieldValue.serverTimestamp() });
-            await db.collection('penaltis').doc(matchId).update({ status: 'finalizado', vencedor: vencedorUid, timeout: true });
-          } else {
-            await db.collection('penaltis').doc(matchId).update({ status: 'finalizado', vencedor: vencedorUid, timeout: true, creditoPendente: { uid: vencedorUid, valor: premioSistema, tipo: 'vitoria' } });
-          }
-        }
+        await chamar('finalizarPenaltiTimeoutV2', { matchId: matchId, motivo: 'timeout' });
       } catch (e) {
-        console.error('Timeout error:', e);
+        console.warn('Timeout:', e && e.message);
       }
-      isProcessing = false;
     }
 
+    var abandonando = false;
     async function abandonarArena() {
-      if (isTreino) {
-        // Treino: simplesmente encerrar
-        try {
-          await db.collection('penaltis').doc(matchId).update({ status: 'finalizado', vencedor: 'empate_timeout' });
-        } catch(e) {}
-        showToast('🤖 Treino encerrado');
-        setTimeout(function() { window.location.href = 'penaltis.html'; }, 800);
-        return;
-      }
-      if (!confirm('🏳️ Tem certeza? Você perderá sua taxa de entrada.')) return;
-      if (isProcessing) return;
-      isProcessing = true;
+      if (!isTreino && !confirm('🏳️ Tem certeza? Você perderá sua taxa de entrada.')) return;
+      if (abandonando) return;
+      abandonando = true;
       try {
-        var d = matchData;
-        if (!d || d.status !== 'em_andamento') { showToast('❌ Partida não está em andamento'); isProcessing = false; return; }
-        var isP1 = myRole === 'jogador1';
-        var vencedorUid = isP1 ? d.jogador2.uid : d.jogador1.uid;
-        var perdedorUid = currentUser.uid;
-        var premioSistema = d.premioSistema || 4;
-        await db.collection('penaltis').doc(matchId).update({ status: 'finalizado', vencedor: vencedorUid, abandonou: perdedorUid, creditoPendente: { uid: vencedorUid, valor: premioSistema, tipo: 'wo' } });
-        var nomePerdedor = isP1 ? d.jogador1.nome : d.jogador2.nome;
-        try {
-          await db.collection('notificacoes').add({ para: vencedorUid, tipo: 'penalti_resultado', titulo: '🏆 Vitória por W.O.!', mensagem: nomePerdedor + ' abandonou! Prêmio Yellup: ' + premioSistema + ' créditos.', link: 'penaltis.html', lida: false, data: firebase.firestore.FieldValue.serverTimestamp() });
-        } catch (ne) { console.warn('Notif:', ne); }
-        showToast('🏳️ Partida abandonada');
+        if (!matchData || matchData.status !== 'em_andamento') { showToast('❌ Partida não está em andamento'); abandonando = false; return; }
+        await chamar('finalizarPenaltiTimeoutV2', { matchId: matchId, motivo: 'abandono' });
+        if (isTreino) {
+          showToast('🤖 Treino encerrado');
+          setTimeout(function() { window.location.href = 'penaltis.html'; }, 800);
+        } else {
+          showToast('🏳️ Partida abandonada');
+        }
       } catch (e) {
         console.error('Abandon error:', e);
         showToast('❌ Erro ao abandonar');
       }
-      isProcessing = false;
+      abandonando = false;
     }
 
     // ============================================================
@@ -1580,9 +1569,9 @@
       var rodada = matchData.rodadaAtual || 1;
       var cobrador = getCobrador(rodada);
       var iAmCobrador = cobrador === myRole;
-      var minhaEscolha = matchData['escolha' + capitalize(myRole)];
-      var outroRole = myRole === 'jogador1' ? 'jogador2' : 'jogador1';
-      var outroEscolha = matchData['escolha' + capitalize(outroRole)];
+      // 🔒 As escolhas ficam guardadas no servidor. Aqui só sabemos se NÓS já escolhemos nesta rodada.
+      var minhaEscolha = jaEscolhi(rodada);
+      var outroEscolha = null;
 
       var instrEl = document.getElementById('instruction');
       var btnEl = document.getElementById('btnConfirm');
@@ -1634,10 +1623,6 @@
         btnEl.textContent = 'Selecione um quadrante';
       }
 
-      // Both chose → resolve!
-      if (minhaEscolha && outroEscolha && !isProcessing) {
-        resolverRodada(cobrador, minhaEscolha, outroEscolha);
-      }
     }
 
     // ============================================================
@@ -1744,17 +1729,7 @@
       return 'MC';
     }
 
-    async function botResponder() {
-      try {
-        var rodada = matchData.rodadaAtual || 1;
-        var cobrador = getCobrador(rodada);
-        var botRole = myRole === 'jogador1' ? 'jogador2' : 'jogador1';
-        var isBotCobrador = cobrador === botRole;
-        var escolha = botEscolher(isBotCobrador ? 'chute' : 'defesa');
-        var campo = 'escolha' + capitalize(botRole);
-        await db.collection('penaltis').doc(matchId).update({ [campo]: escolha });
-      } catch(e) { console.warn('Bot error:', e); }
-    }
+    // 🤖 No treino o bot escolhe no servidor, junto com a sua cobrança (cobrarPenaltiV2).
 
     // ============================================================
     // ZONE SELECTION
@@ -1772,9 +1747,9 @@
     // ============================================================
     var ZONAS = ['TL','TC','TR','ML','MC','MR','BL','BC','BR'];
     var TEMPO_DECISAO_MS = 10000;        // tempo para escolher o canto
-    var TOLERANCIA_ADVERSARIO_MS = 15000; // espera pelo adversário antes de sortear por ele
+    var TOLERANCIA_ADVERSARIO_MS = 12000; // depois de escolher, espera isto antes de perguntar ao servidor
     var turno = { rodada: 0, prazo: 0, reserva: null, timer: null, enviado: false };
-    var vigia = { rodada: 0, timer: null };
+    var vigia = { rodada: 0, timer: null, tentativas: 0 };
 
     function zonaAleatoria() {
       var n;
@@ -1812,20 +1787,48 @@
       }
       confirmarEscolha();
     }
-    // Se o adversário sumir (sem internet), sorteia o canto dele para a rodada não travar
+    // Guarda só o NÚMERO da rodada em que já escolhemos (nunca o canto)
+    var escolhaEnviada = 0;
+    try { escolhaEnviada = parseInt(sessionStorage.getItem('pen:' + matchId) || '0', 10) || 0; } catch (e) {}
+    function jaEscolhi(rodada) { return escolhaEnviada === rodada; }
+    function marcarEscolhida(rodada) {
+      escolhaEnviada = rodada;
+      try { sessionStorage.setItem('pen:' + matchId, String(rodada)); } catch (e) {}
+    }
+    function pararRelogios() {
+      turno.enviado = true;
+      clearInterval(turno.timer);
+      clearTimeout(vigia.timer);
+      var el = document.getElementById('turnTimer');
+      if (el) el.style.display = 'none';
+    }
+
+    // Se o adversário sumir (sem internet), pedimos ao SERVIDOR para sortear o canto dele.
+    // Quem confere o prazo é o servidor; se ainda for cedo ele diz quanto falta.
     function vigiarAdversario(rodada) {
-      if (vigia.rodada === rodada) return;
+      if (isTreino || vigia.rodada === rodada) return;
       clearTimeout(vigia.timer);
       vigia.rodada = rodada;
+      vigia.tentativas = 0;
+      agendarVigia(rodada, TOLERANCIA_ADVERSARIO_MS);
+    }
+    function agendarVigia(rodada, ms) {
+      clearTimeout(vigia.timer);
       vigia.timer = setTimeout(function() {
-        try {
-          if (!matchData || matchData.status !== 'em_andamento' || (matchData.rodadaAtual || 1) !== rodada) return;
-          var outro = myRole === 'jogador1' ? 'jogador2' : 'jogador1';
-          if (matchData['escolha' + capitalize(outro)]) return;
-          var campo = {}; campo['escolha' + capitalize(outro)] = zonaAleatoria();
-          db.collection('penaltis').doc(matchId).update(campo).catch(function(e) { console.warn('Vigia:', e); });
-        } catch (e) { console.warn('Vigia:', e); }
-      }, TOLERANCIA_ADVERSARIO_MS);
+        if (!matchData || matchData.status !== 'em_andamento' || (matchData.rodadaAtual || 1) !== rodada || isProcessing) return;
+        chamar('forcarRodadaPenaltiV2', { matchId: matchId }).then(function(r) {
+          if (r && r.aguardarMs > 0) agendarVigia(rodada, Math.min(r.aguardarMs + 400, 60000));
+        }).catch(function(e) {
+          console.warn('Vigia:', e && e.message);
+          if (e && e.code === 'functions/failed-precondition') {
+            // o servidor não tem a nossa escolha desta rodada: libera para escolher de novo
+            escolhaEnviada = 0; vigia.rodada = 0;
+            if (!isProcessing) desenharEstado();
+          } else if (++vigia.tentativas < 6) {
+            agendarVigia(rodada, 8000);
+          }
+        });
+      }, ms);
     }
 
     function enableGoalGrid() { document.querySelectorAll('.goal-zone').forEach(function(z) { z.classList.remove('disabled'); }); }
@@ -1849,25 +1852,25 @@
       if (!selectedZone) return;
       var btn = document.getElementById('btnConfirm');
       btn.disabled = true;
+      var rodadaEnvio = matchData.rodadaAtual || 1;
 
       try {
-        var campo = 'escolha' + capitalize(myRole);
-        await db.collection('penaltis').doc(matchId).update({
-          [campo]: selectedZone
-        });
+        // 🔒 A escolha vai para o servidor e fica num lugar que o adversário não consegue ler
+        await chamar('cobrarPenaltiV2', { matchId: matchId, escolha: selectedZone });
+        marcarEscolhida(rodadaEnvio);
+
+        // A rodada pode já ter sido resolvida enquanto a chamada voltava (treino, ou adversário já tinha escolhido)
+        if (isProcessing || !matchData || matchData.status !== 'em_andamento' || (matchData.rodadaAtual || 1) !== rodadaEnvio) return;
 
         disableGoalGrid();
         setTimeout(function() { if (!isProcessing) document.getElementById('stadium3d').classList.add('aguardando'); }, 350);
         document.getElementById('instruction').className = 'instruction waiting';
         document.getElementById('instruction').innerHTML = '<span class="waiting-spinner"></span> Aguardando adversário...';
         btn.textContent = 'Aguardando...';
-
-        // 🤖 Bot responde automaticamente no treino
-        if (isTreino) {
-          setTimeout(function() { botResponder(); }, 600 + Math.random() * 1000);
-        }
+        vigiarAdversario(rodadaEnvio);
       } catch (e) {
         console.error('Erro ao enviar escolha:', e);
+        if (isProcessing || !matchData || matchData.status !== 'em_andamento' || (matchData.rodadaAtual || 1) !== rodadaEnvio) return;
         showToast('❌ Erro ao enviar escolha');
         btn.disabled = false;
         // libera nova tentativa (manual ou automática em 3s)
@@ -1878,26 +1881,25 @@
     }
 
     // ============================================================
-    // RESOLVE ROUND
+    // MOSTRAR A RODADA (o resultado já vem pronto do servidor)
     // ============================================================
-    async function resolverRodada(cobrador, minhaEscolha, outroEscolha) {
+    async function apresentarRodada(r) {
       isProcessing = true;
+      pararRelogios();
       disableGoalGrid();
-
-      var iAmCobrador = cobrador === myRole;
-      var chute = iAmCobrador ? minhaEscolha : outroEscolha;
-      var defesa = iAmCobrador ? outroEscolha : minhaEscolha;
-      var isGol = chute !== defesa;
+      var instr0 = document.getElementById('instruction');
+      instr0.className = 'instruction';
+      instr0.textContent = '⚽ Cobrança!';
 
       // Play field animation (ball + goalkeeper)
-      await animateResult(chute, defesa, isGol);
+      await animateResult(r.chute, r.defesa, r.gol);
 
       // Show dramatic result splash with avatar
-      mostrarResultSplash(isGol, cobrador);
+      mostrarResultSplash(r.gol, r.cobrador);
 
       // Also update instruction bar
       var instrEl = document.getElementById('instruction');
-      if (isGol) {
+      if (r.gol) {
         instrEl.className = 'instruction result-gol';
         instrEl.textContent = '⚽ GOOOL!!!';
       } else {
@@ -1905,21 +1907,11 @@
         instrEl.textContent = '🧤 DEFENDEU!!!';
       }
 
-      // Only jogador1 writes (avoids race condition)
-      if (myRole === 'jogador1') {
-        await processarResultado(chute, defesa, isGol, cobrador);
-      }
-
-      // After splash + result, unlock and re-render for next round
+      // After splash + result, unlock and re-render (próxima rodada ou tela final)
       setTimeout(function() {
         isProcessing = false;
         lastShownRodada = 0; // reset so next round overlay shows
-        if (matchData && matchData.status !== 'finalizado') {
-          renderScoreboard();
-          renderTracker();
-          renderRound();
-          safeApplyTeamColors();
-        }
+        desenharEstado();
       }, 3000);
     }
 
@@ -1965,109 +1957,7 @@
       });
     }
 
-    // ============================================================
-    // PROCESS RESULT (only jogador1 writes — proven logic)
-    // ============================================================
-    async function processarResultado(chute, defesa, isGol, cobrador) {
-      var rodada = matchData.rodadaAtual || 1;
-      var novaRodada = { rodada: rodada, cobrador: cobrador, chute: chute, defesa: defesa, gol: isGol };
-      var rodadas = (matchData.rodadas || []).concat([novaRodada]);
-      var placar = {
-        jogador1: (matchData.placar ? matchData.placar.jogador1 : 0) || 0,
-        jogador2: (matchData.placar ? matchData.placar.jogador2 : 0) || 0
-      };
-      if (isGol) placar[cobrador]++;
-
-      var status = 'em_andamento';
-      var vencedor = null;
-
-      // After exactly 10 rounds (5 each): check score difference
-      // NOTE: Must be === 10, not >= 10! Sudden death logic handles rounds > 10
-      if (rodadas.length === 10 && placar.jogador1 !== placar.jogador2) {
-        status = 'finalizado';
-        vencedor = placar.jogador1 > placar.jogador2 ? matchData.jogador1.uid : matchData.jogador2.uid;
-      }
-
-      // Early finish (rounds 6-9): mathematically impossible to catch up
-      if (status === 'em_andamento' && rodadas.length >= 6 && rodadas.length < 10) {
-        // P1 kicks odd rounds (1,3,5,7,9), P2 kicks even rounds (2,4,6,8,10)
-        var remainingForP1 = 5 - Math.ceil(rodadas.length / 2);
-        var remainingForP2 = 5 - Math.floor(rodadas.length / 2);
-
-        if (placar.jogador1 > placar.jogador2 + remainingForP2) {
-          status = 'finalizado'; vencedor = matchData.jogador1.uid;
-        } else if (placar.jogador2 > placar.jogador1 + remainingForP1) {
-          status = 'finalizado'; vencedor = matchData.jogador2.uid;
-        }
-      }
-
-      // Sudden death: after every pair of extra kicks (12, 14, 16...)
-      if (status === 'em_andamento' && rodadas.length > 10 && rodadas.length % 2 === 0) {
-        if (placar.jogador1 !== placar.jogador2) {
-          status = 'finalizado';
-          vencedor = placar.jogador1 > placar.jogador2 ? matchData.jogador1.uid : matchData.jogador2.uid;
-        }
-      }
-
-      var update = {
-        rodadas: rodadas,
-        placar: placar,
-        rodadaAtual: rodadas.length + 1,
-        escolhaJogador1: null,
-        escolhaJogador2: null
-      };
-
-      if (status === 'finalizado') {
-        update.status = 'finalizado';
-        update.vencedor = vencedor;
-        update.stats = computeStats(rodadas);
-
-        // Pay winner: system prize (not from opponent!)
-        if (vencedor && !(matchData.tipo === 'treino')) {
-          var premio = matchData.premioSistema || 4;
-          if (vencedor === currentUser.uid) {
-            await db.collection('usuarios').doc(currentUser.uid).update({
-              creditos: firebase.firestore.FieldValue.increment(premio)
-            });
-            await db.collection('usuarios').doc(currentUser.uid).collection('extrato').doc().set({
-              tipo: 'entrada',
-              valor: premio,
-              descricao: 'Pênaltis: prêmio Yellup! (+' + premio + ' créditos)',
-              data: firebase.firestore.FieldValue.serverTimestamp()
-            });
-          } else {
-            update.creditoPendente = { uid: vencedor, valor: premio, tipo: 'vitoria' };
-          }
-
-          // Notify loser
-          var perdedor = vencedor === matchData.jogador1.uid ? matchData.jogador2.uid : matchData.jogador1.uid;
-          var nomeVencedor = vencedor === matchData.jogador1.uid ? matchData.jogador1.nome : matchData.jogador2.nome;
-          try {
-            await db.collection('notificacoes').add({
-              para: perdedor,
-              tipo: 'penalti_resultado',
-              titulo: '⚽ Resultado Pênaltis',
-              mensagem: 'Perdeu para ' + nomeVencedor + ' (' + placar.jogador1 + '×' + placar.jogador2 + '). Taxa: -' + (matchData.valorAposta || 2) + ' créditos',
-              lida: false,
-              data: firebase.firestore.FieldValue.serverTimestamp()
-            });
-          } catch(e) { console.log('Notif error:', e); }
-        }
-
-        // 🤖 Treino: dar XP ao jogador
-        if (matchData.tipo === 'treino') {
-          try {
-            await db.collection('usuarios').doc(currentUser.uid).update({
-              xp: firebase.firestore.FieldValue.increment(5)
-            });
-          } catch(e) { console.warn('XP treino:', e); }
-        }
-      }
-
-      // *** WRITE IMMEDIATELY — no setTimeout ***
-      // The re-render safety net in resolverRodada handles the timing
-      await db.collection('penaltis').doc(matchId).update(update);
-    }
+    // (O cálculo do placar, o fim da partida e o pagamento do prêmio agora são feitos no servidor.)
 
     // ============================================================
     // COMPUTE STATS
@@ -2098,16 +1988,10 @@
 
       // Claim pending credits if I'm the winner and credits haven't been claimed yet
       if (matchData.creditoPendente && matchData.creditoPendente.uid === currentUser.uid && matchData.tipo !== 'treino') {
-        (async () => {
-          try {
-            var pendente = matchData.creditoPendente;
-            await db.collection('usuarios').doc(currentUser.uid).update({ creditos: firebase.firestore.FieldValue.increment(pendente.valor) });
-            var desc = pendente.tipo === 'wo' ? 'Pênaltis: vitória por W.O. (+' + pendente.valor + ')' : pendente.tipo === 'reembolso' ? 'Pênaltis: empate por tempo (reembolso)' : 'Pênaltis: vitória! (+' + pendente.valor + ' créditos)';
-            await db.collection('usuarios').doc(currentUser.uid).collection('extrato').doc().set({ tipo: 'entrada', valor: pendente.valor, descricao: desc, data: firebase.firestore.FieldValue.serverTimestamp() });
-            await db.collection('penaltis').doc(matchId).update({ creditoPendente: firebase.firestore.FieldValue.delete() });
-            console.log('💰 Credits claimed:', pendente.valor);
-          } catch (e) { console.warn('Claim credits:', e); }
-        })();
+        // só existe em partidas antigas; as novas já são pagas direto pelo servidor
+        chamar('resgatarPremioPenaltiV2', { matchId: matchId })
+          .then(function(r) { console.log('💰 Credits claimed:', r && r.valor); })
+          .catch(function(e) { console.warn('Claim credits:', e && e.message); });
       }
 
       var isTimeout = matchData.vencedor === 'empate_timeout';

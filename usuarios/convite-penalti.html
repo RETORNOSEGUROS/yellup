@@ -104,6 +104,7 @@
   <script src="https://www.gstatic.com/firebasejs/9.22.2/firebase-app-compat.js"></script>
   <script src="https://www.gstatic.com/firebasejs/9.22.2/firebase-auth-compat.js"></script>
   <script src="https://www.gstatic.com/firebasejs/9.22.2/firebase-firestore-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/9.22.2/firebase-functions-compat.js"></script>
   <script>
     // ===== CAMISETA SVG =====
     function gerarCamisetaSVG(c1,c2,c3){
@@ -382,25 +383,9 @@
         const meusCred=currentUserData?.creditos||0;
         if(meusCred<valor){showToast('❌ Créditos insuficientes (precisa de 2 💎)');accepting=false;if(btn){btn.disabled=false;btn.textContent='⚽ Aceitar Desafio!'}return}
 
-        // Deduct credits (queimados)
-        const nome=currentUserData.usuarioUnico||currentUserData.usuario||currentUserData.nome||'Jogador';
-        await db.collection('usuarios').doc(currentUser.uid).update({creditos:firebase.firestore.FieldValue.increment(-valor)});
-
-        // Build player data
-        const j2={uid:currentUser.uid,nome,avatarUrl:currentUserData.avatarUrl||null};
-        if(selectedTimeData) j2.time={id:selectedTimeData.id,nome:selectedTimeData.nome,primaria:selectedTimeData.primaria,secundaria:selectedTimeData.secundaria,terciaria:selectedTimeData.terciaria,abreviacao:selectedTimeData.abreviacao};
-
-        // Update match - FIRST to write wins
-        await db.collection('penaltis').doc(matchId).update({
-          jogador2:j2,
-          status:'em_andamento'
-        });
-
-        // Extrato
-        await db.collection('usuarios').doc(currentUser.uid).collection('extrato').doc().set({
-          tipo:'saida',valor,descricao:'Pênaltis: taxa de entrada (queimada)',
-          data:firebase.firestore.FieldValue.serverTimestamp()
-        });
+        // 🔒 O servidor confere se o desafio ainda vale, debita a taxa e inicia a partida
+        const timeEscolhido=selectedTimeData?{id:selectedTimeData.id,nome:selectedTimeData.nome,primaria:selectedTimeData.primaria,secundaria:selectedTimeData.secundaria,terciaria:selectedTimeData.terciaria,abreviacao:selectedTimeData.abreviacao}:null;
+        await firebase.functions().httpsCallable('aceitarPenaltiV2')({matchId,time:timeEscolhido});
 
         showToast('✅ Aceito! Entrando na arena...');
         clearInterval(timerInterval);
@@ -409,10 +394,15 @@
       }catch(e){
         console.error('Aceitar:',e);
         // If update fails (someone else accepted first), the match status changed
-        if(e.code==='not-found'||e.code==='permission-denied'){
+        const cod=(e.code||'').replace('functions/','');
+        if(cod==='not-found'||cod==='permission-denied'){
+          showError('⚡','Desafio indisponível',e.message||'Alguém foi mais rápido!');
+        }else if(cod==='deadline-exceeded'){
+          showError('⏰','Tempo esgotado','Este desafio expirou.');
+        }else if(cod==='failed-precondition'&&/aceito|encerrado/.test(e.message||'')){
           showError('⚡','Desafio já aceito','Alguém foi mais rápido!');
         }else{
-          showToast('❌ Erro ao aceitar');
+          showToast((cod&&cod!=='internal'&&e.message)?e.message:'❌ Erro ao aceitar');
           accepting=false;
           if(btn){btn.disabled=false;btn.textContent=`⚽ Aceitar Desafio!`}
         }

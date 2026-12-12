@@ -243,16 +243,26 @@
   <script src="https://www.gstatic.com/firebasejs/9.22.2/firebase-app-compat.js"></script>
   <script src="https://www.gstatic.com/firebasejs/9.22.2/firebase-auth-compat.js"></script>
   <script src="https://www.gstatic.com/firebasejs/9.22.2/firebase-firestore-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/9.22.2/firebase-functions-compat.js"></script>
   <script>
     var firebaseConfig={apiKey:"AIzaSyC5ZrkEy7KuCFJOtPvI7-P-JcA0MF4im5c",authDomain:"painel-yellup.firebaseapp.com",projectId:"painel-yellup",storageBucket:"painel-yellup.appspot.com",messagingSenderId:"608347210297",appId:"1:608347210297:web:75092713724e617c7203e8",measurementId:"G-SYZ16X31KQ"};
     if(!firebase.apps.length)firebase.initializeApp(firebaseConfig);
     const db=firebase.firestore(),auth=firebase.auth();
+    // 🔒 Criar, aceitar, cancelar, abandonar e pagar: tudo pelo servidor (Cloud Functions). Esta página só LÊ o Firestore.
+    const fns=firebase.functions();
+    const chamar=(nome,dados)=>fns.httpsCallable(nome)(dados||{}).then(r=>r.data);
+    const msgErro=(e,padrao)=>(e&&e.message&&e.code&&e.code!=='functions/internal'&&e.code!=='internal')?e.message:padrao;
+    async function atualizarCreditos(){
+      try{
+        const doc=await db.collection('usuarios').doc(currentUser.uid).get();
+        if(doc.exists){currentUserData=doc.data();document.getElementById('myCredits').textContent=(currentUserData.creditos||0).toLocaleString()}
+      }catch(e){console.error('Créditos:',e)}
+    }
     auth.setPersistence(firebase.auth.Auth.Persistence.LOCAL).catch(e=>console.error(e));
 
     let currentUser=null,currentUserData=null,allMatches=[],allFriends=[],allUsers=[],friendUids=new Set(),selectedFriendUid=null,modalMode='amigo',currentTab='abertas';
     let allTimes=[],selectedTimeId=null,selectedTimeData=null;
     let acceptingMatchId=null,acceptingMatchValor=0,selectedTimeAcceptId=null,selectedTimeAcceptData=null;
-    let unsubDisputas=null;
     let shareMatchId=null,shareTimerInterval=null;
     const STALE_TIMEOUT=5*60*1000; // 5 minutos (era 1 hora)
     const MAX_HISTORY=5;
@@ -274,32 +284,95 @@
       carregarDisputas();
       carregarAmigos();
       carregarTimes();
-      limparJogosPresos();
+      resgatarCreditos();
+      setInterval(limparJogosPresos,20000); // só confere as MINHAS disputas já carregadas (não lê nada)
     });
 
     // Fix freeze: reload user data when returning from arena/other pages
     document.addEventListener('visibilitychange',async()=>{
       if(document.visibilityState==='visible'&&currentUser){
         try{
-          const doc=await db.collection('usuarios').doc(currentUser.uid).get();
-          if(doc.exists){currentUserData=doc.data();document.getElementById('myCredits').textContent=(currentUserData.creditos||0).toLocaleString()}
+          await atualizarCreditos();
+          if(historicoCarregado) carregarHistorico(true);
           renderCurrentTab();
         }catch(e){console.error('Refresh:',e)}
       }
     });
 
-    // SIMPLE QUERY - no composite index needed, just orderBy timestamp
+    // 📡 Tempo real SÓ nas disputas que são minhas (antes: as 30 últimas de todo mundo).
+    // 4 consultas pequenas, todas por igualdade (não precisam de índice composto):
+    //   recebidas  → desafios feitos para mim, aguardando
+    //   abertasMinhas → meu desafio aberto            ativasJ1 / ativasJ2 → partidas em andamento
+    // O histórico é buscado só quando a aba é aberta (carregarHistorico).
+    let unsubs=[];
+    const fontes={recebidas:[],abertasMinhas:[],ativasJ1:[],ativasJ2:[]};
+    const fontesProntas={};
+    let historico=[],historicoCarregado=false,historicoCarregando=false;
+    let minhasAbertasAntes=new Set(),limpezaInicialFeita=false;
+
+    function juntarDisputas(){
+      const mapa=new Map();
+      [...historico,...fontes.recebidas,...fontes.abertasMinhas,...fontes.ativasJ1,...fontes.ativasJ2].forEach(d=>mapa.set(d.id,d));
+      allMatches=[...mapa.values()].sort((a,b)=>(b.criadoEm?.seconds||0)-(a.criadoEm?.seconds||0));
+    }
+
     function carregarDisputas(){
-      if(unsubDisputas) unsubDisputas();
-      unsubDisputas=db.collection('penaltis').orderBy('criadoEm','desc').limit(30).onSnapshot(snap=>{
-        allMatches=[];
-        snap.forEach(doc=>allMatches.push({id:doc.id,...doc.data()}));
-        allMatches.sort((a,b)=>(b.criadoEm?.seconds||0)-(a.criadoEm?.seconds||0));
-        renderCurrentTab();
-      },err=>{
-        console.error('Query error:',err);
-        renderCurrentTab();
-      });
+      unsubs.forEach(u=>u());unsubs=[];
+      const uid=currentUser.uid,col=db.collection('penaltis');
+      const ouvir=(nome,query)=>{
+        unsubs.push(query.onSnapshot(snap=>{
+          fontes[nome]=snap.docs.map(doc=>({id:doc.id,...doc.data()}));
+          fontesProntas[nome]=true;
+          aoAtualizarDisputas();
+        },err=>{console.error('Query '+nome+':',err);fontesProntas[nome]=true;renderCurrentTab()}));
+      };
+      ouvir('recebidas',col.where('desafiadoUid','==',uid).where('status','==','aguardando'));
+      ouvir('abertasMinhas',col.where('jogador1.uid','==',uid).where('status','==','aguardando'));
+      ouvir('ativasJ1',col.where('jogador1.uid','==',uid).where('status','==','em_andamento'));
+      ouvir('ativasJ2',col.where('jogador2.uid','==',uid).where('status','==','em_andamento'));
+    }
+
+    function aoAtualizarDisputas(){
+      // Meu desafio foi aceito → entra direto na arena (a 1ª rodada tem prazo)
+      fontes.abertasMinhas.forEach(d=>minhasAbertasAntes.add(d.id)); // tudo que já vi como "meu desafio aberto"
+      const aceita=fontes.ativasJ1.find(d=>minhasAbertasAntes.has(d.id)&&d.tipo!=='treino');
+      juntarDisputas();
+      renderCurrentTab();
+      if(aceita){
+        showToast('⚽ Desafio aceito! Entrando na arena...');
+        setTimeout(()=>window.location.href=`arena-penalti.html?id=${aceita.id}`,900);
+        return;
+      }
+      if(!limpezaInicialFeita&&fontesProntas.abertasMinhas&&fontesProntas.ativasJ1&&fontesProntas.ativasJ2){
+        limpezaInicialFeita=true;
+        limparJogosPresos();
+      }
+    }
+
+    // Histórico: uma leitura só, quando a aba é aberta
+    async function carregarHistorico(forcar){
+      if(historicoCarregando||(historicoCarregado&&!forcar)) return;
+      historicoCarregando=true;
+      const uid=currentUser.uid,col=db.collection('penaltis');
+      const buscar=async campo=>{
+        try{
+          // precisa do índice (campo, status, criadoEm) — está no firestore.indexes.json que acompanha
+          return await col.where(campo,'==',uid).where('status','==','finalizado').orderBy('criadoEm','desc').limit(15).get();
+        }catch(e){
+          console.warn('Histórico sem índice, usando consulta simples:',e.code||e.message);
+          return await col.where(campo,'==',uid).where('status','==','finalizado').limit(40).get();
+        }
+      };
+      try{
+        const [a,b]=await Promise.all([buscar('jogador1.uid'),buscar('jogador2.uid')]);
+        const mapa=new Map();
+        [...a.docs,...b.docs].forEach(doc=>mapa.set(doc.id,{id:doc.id,...doc.data()}));
+        historico=[...mapa.values()];
+        historicoCarregado=true;
+      }catch(e){console.error('Histórico:',e)}
+      historicoCarregando=false;
+      juntarDisputas();
+      if(currentTab==='historico') renderHistorico();
     }
 
     async function carregarAmigos(){
@@ -431,7 +504,7 @@
     function renderCurrentTab(){
       if(currentTab==='abertas')renderAbertas();
       else if(currentTab==='minhas')renderMinhas();
-      else renderHistorico();
+      else{renderHistorico();carregarHistorico()}
     }
 
     function renderAbertas(){
@@ -483,7 +556,7 @@
     function renderHistorico(){
       const c=document.getElementById('contentHistorico');
       const all=allMatches.filter(d=>d.status==='finalizado'&&(d.jogador1?.uid===currentUser.uid||d.jogador2?.uid===currentUser.uid));
-      if(!all.length){c.innerHTML='<div class="empty-state"><div class="empty-icon">📋</div><p>Jogue sua primeira disputa!</p></div>';return}
+      if(!all.length){c.innerHTML=historicoCarregado?'<div class="empty-state"><div class="empty-icon">📋</div><p>Jogue sua primeira disputa!</p></div>':'<div class="empty-state"><div class="empty-icon">⏳</div><p>Carregando histórico...</p></div>';return}
       const list=showAllHistory?all:all.slice(0,MAX_HISTORY);
       let html=list.map(d=>{
         const isTimeout=d.vencedor==='empate_timeout';
@@ -560,16 +633,9 @@
       return await contarHoje();
     }
     async function contarHoje() {
-      const hoje = new Date();
-      hoje.setHours(0,0,0,0);
-      const hojeMs = hoje.getTime();
-      // Contar disputas de hoje onde participei (como criador ou como aceitante), excluindo treinos
-      const total = allMatches.filter(d => {
-        const criado = d.criadoEm?.toDate ? d.criadoEm.toDate().getTime() : 0;
-        if (criado < hojeMs) return false;
-        if (d.tipo === 'treino') return false; // treinos não contam
-        return d.jogador1?.uid === currentUser.uid || d.jogador2?.uid === currentUser.uid;
-      }).length;
+      const hoje = new Intl.DateTimeFormat('en-CA',{timeZone:'America/Sao_Paulo'}).format(new Date());
+      const l = currentUserData?.limitesDiarios || {};
+      const total = l.penaltisDia === hoje ? (l.penaltisHoje || 0) : 0;
       const limite = 2;
       if (total >= limite) return { ok: false, restantes: 0, msg: `❌ Limite diário atingido (${limite}/dia). Adquira um Passe para jogar ilimitado!` };
       return { ok: true, restantes: limite - total };
@@ -592,53 +658,28 @@
       fecharModal();
       try{
         const nome=currentUserData.usuarioUnico||currentUserData.usuario||currentUserData.nome||'Jogador';
-        await db.collection('usuarios').doc(currentUser.uid).update({creditos:firebase.firestore.FieldValue.increment(-valor)});
-        const j1={uid:currentUser.uid,nome,avatarUrl:currentUserData.avatarUrl||null};
-        if(selectedTimeData) j1.time={id:selectedTimeData.id,nome:selectedTimeData.nome,primaria:selectedTimeData.primaria,secundaria:selectedTimeData.secundaria,terciaria:selectedTimeData.terciaria,abreviacao:selectedTimeData.abreviacao};
-        console.log('🎽 Criando disputa - j1:', JSON.stringify(j1));
-        const matchData={jogador1:j1,jogador2:null,status:'aguardando',valorAposta:valor,premioSistema:4,modeloV2:true,rodadaAtual:1,rodadas:[],placar:{jogador1:0,jogador2:0},escolhaJogador1:null,escolhaJogador2:null,vencedor:null,criadoEm:firebase.firestore.FieldValue.serverTimestamp(),expiraEm:new Date(Date.now()+5*60*1000)};
-        // ✅ Sempre desafio direto (sem disputas públicas)
         const amigoData=[...allFriends,...allUsers].find(f=>f.uid===selectedFriendUid);
-        matchData.desafiadoUid=selectedFriendUid;
-        matchData.desafiadoNome=amigoData?.nome||'Jogador';
-        await db.collection('notificacoes').add({para:selectedFriendUid,de:currentUser.uid,tipo:'desafio_penalti',titulo:'⚽ Desafio de Pênaltis!',mensagem:`${nome} te desafiou para pênaltis! 🎟️ Taxa: 2 créditos • 🏆 Prêmio: 4 créditos`,link:'penaltis.html',lida:false,data:firebase.firestore.FieldValue.serverTimestamp()});
-        const docRef=await db.collection('penaltis').add(matchData);
-        await db.collection('usuarios').doc(currentUser.uid).collection('extrato').doc().set({tipo:'saida',valor,descricao:'Pênaltis: taxa de entrada (queimada)',data:firebase.firestore.FieldValue.serverTimestamp()});
-        currentUserData.creditos-=valor;
-        document.getElementById('myCredits').textContent=currentUserData.creditos.toLocaleString();
+        // ✅ Sempre desafio direto. O servidor confere créditos e limite, debita a taxa e avisa o desafiado.
+        const r=await chamar('criarPenaltiV2',{
+          desafiadoUid:selectedFriendUid,
+          desafiadoNome:amigoData?.nome||'Jogador',
+          time:selectedTimeData?{id:selectedTimeData.id,nome:selectedTimeData.nome,primaria:selectedTimeData.primaria,secundaria:selectedTimeData.secundaria,terciaria:selectedTimeData.terciaria,abreviacao:selectedTimeData.abreviacao}:null
+        });
+        await atualizarCreditos();
 
         // ✅ Mostrar modal de compartilhamento
-        abrirShare(docRef.id, valor, nome);
+        abrirShare(r.matchId, valor, nome);
 
-      }catch(e){console.error('Criar:',e);showToast('❌ Erro ao criar')}
+      }catch(e){console.error('Criar:',e);showToast(msgErro(e,'❌ Erro ao criar'))}
     }
 
     // 🤖 TREINO CONTRA BOT
     async function criarTreino(){
       try{
-        const nome=currentUserData.usuarioUnico||currentUserData.usuario||currentUserData.nome||'Jogador';
-        const j1={uid:currentUser.uid,nome,avatarUrl:currentUserData.avatarUrl||null};
-        if(selectedTimeData) j1.time={id:selectedTimeData.id,nome:selectedTimeData.nome,primaria:selectedTimeData.primaria,secundaria:selectedTimeData.secundaria,terciaria:selectedTimeData.terciaria,abreviacao:selectedTimeData.abreviacao};
-        const matchData={
-          jogador1:j1,
-          jogador2:{uid:'bot_'+currentUser.uid,nome:'🤖 Bot Yellup',avatarUrl:null},
-          status:'em_andamento',
-          tipo:'treino',
-          valorAposta:0,
-          premioSistema:0,
-          modeloV2:true,
-          rodadaAtual:1,
-          rodadas:[],
-          placar:{jogador1:0,jogador2:0},
-          escolhaJogador1:null,
-          escolhaJogador2:null,
-          vencedor:null,
-          criadoEm:firebase.firestore.FieldValue.serverTimestamp()
-        };
-        const docRef=await db.collection('penaltis').add(matchData);
+        const r=await chamar('criarTreinoPenaltiV2',{time:selectedTimeData?{id:selectedTimeData.id,nome:selectedTimeData.nome,primaria:selectedTimeData.primaria,secundaria:selectedTimeData.secundaria,terciaria:selectedTimeData.terciaria,abreviacao:selectedTimeData.abreviacao}:null});
         showToast('🤖 Treino iniciado! Sem custo, +5 XP');
-        setTimeout(()=>window.location.href=`arena-penalti.html?id=${docRef.id}&modo=treino`,600);
-      }catch(e){console.error('Treino:',e);showToast('❌ Erro ao criar treino')}
+        setTimeout(()=>window.location.href=`arena-penalti.html?id=${r.matchId}&modo=treino`,600);
+      }catch(e){console.error('Treino:',e);showToast(msgErro(e,'❌ Erro ao criar treino'))}
     }
 
     // ACEITAR - show team picker first
@@ -664,120 +705,73 @@
 
       document.getElementById('modalAcceptTeam').classList.remove('active');
       try{
-        const nome=currentUserData.usuarioUnico||currentUserData.usuario||currentUserData.nome||'Jogador';
-        await db.collection('usuarios').doc(currentUser.uid).update({creditos:firebase.firestore.FieldValue.increment(-valor)});
-        const j2={uid:currentUser.uid,nome,avatarUrl:currentUserData.avatarUrl||null};
-        if(selectedTimeAcceptData) j2.time={id:selectedTimeAcceptData.id,nome:selectedTimeAcceptData.nome,primaria:selectedTimeAcceptData.primaria,secundaria:selectedTimeAcceptData.secundaria,terciaria:selectedTimeAcceptData.terciaria,abreviacao:selectedTimeAcceptData.abreviacao};
-        console.log('🎽 Aceitando disputa - j2:', JSON.stringify(j2));
-        await db.collection('penaltis').doc(id).update({jogador2:j2,status:'em_andamento'});
-        await db.collection('usuarios').doc(currentUser.uid).collection('extrato').doc().set({tipo:'saida',valor,descricao:'Pênaltis: taxa de entrada (queimada)',data:firebase.firestore.FieldValue.serverTimestamp()});
-        currentUserData.creditos-=valor;
+        // O servidor confere se o desafio ainda vale, debita a taxa e inicia a partida
+        await chamar('aceitarPenaltiV2',{matchId:id,time:selectedTimeAcceptData?{id:selectedTimeAcceptData.id,nome:selectedTimeAcceptData.nome,primaria:selectedTimeAcceptData.primaria,secundaria:selectedTimeAcceptData.secundaria,terciaria:selectedTimeAcceptData.terciaria,abreviacao:selectedTimeAcceptData.abreviacao}:null});
+        currentUserData.creditos=(currentUserData.creditos||0)-valor;
         document.getElementById('myCredits').textContent=currentUserData.creditos.toLocaleString();
         showToast('✅ Aceito! Entrando na arena...');
         setTimeout(()=>window.location.href=`arena-penalti.html?id=${id}`,800);
-      }catch(e){console.error('Aceitar:',e);showToast('❌ Erro ao aceitar')}
+      }catch(e){console.error('Aceitar:',e);showToast(msgErro(e,'❌ Erro ao aceitar'))}
     }
 
     // CANCELAR
     async function cancelarDisputa(id){
       try{
-        const doc=await db.collection('penaltis').doc(id).get();
-        const d=doc.data();
-        if(d.jogador1.uid!==currentUser.uid||d.status!=='aguardando'){showToast('❌ Não pode cancelar');return}
-        const reembolso=d.valorAposta||2;
-        await db.collection('usuarios').doc(currentUser.uid).update({creditos:firebase.firestore.FieldValue.increment(reembolso)});
-        await db.collection('penaltis').doc(id).delete();
-        await db.collection('usuarios').doc(currentUser.uid).collection('extrato').doc().set({tipo:'entrada',valor:reembolso,descricao:'Pênaltis: cancelada (reembolso taxa)',data:firebase.firestore.FieldValue.serverTimestamp()});
-        currentUserData.creditos+=reembolso;
-        document.getElementById('myCredits').textContent=currentUserData.creditos.toLocaleString();
+        await chamar('cancelarPenaltiV2',{matchId:id});
+        await atualizarCreditos();
         showToast('✅ Cancelada, taxa devolvida');
-      }catch(e){console.error('Cancelar:',e);showToast('❌ Erro')}
+      }catch(e){console.error('Cancelar:',e);showToast(msgErro(e,'❌ Erro'))}
     }
 
-    // AUTO-CLEANUP: finalize stuck games (>10 min em_andamento) + stale aguardando (>1 hour)
-    // Each player only updates their OWN credits. Opponent claims via resgatarCreditos()
+    // LIMPEZA: confere só as MINHAS disputas que já estão na tela (não lê o banco).
+    //  • meu desafio passou dos 5 min sem ser aceito → cancela e devolve a taxa
+    //  • partida minha passou de 10 min → pede o encerramento por tempo
+    // Nos dois casos quem confere e paga é o servidor.
+    const limpezaPedida=new Set();
     async function limparJogosPresos(){
+      if(!currentUser) return;
       try{
         const agora=Date.now();
         const TIMEOUT=10*60*1000;
-        const STALE_TIMEOUT=5*60*1000; // 5 minutos
+        let mudou=false;
 
-        // Clean stuck em_andamento games where I'm involved
-        const snapEm=await db.collection('penaltis').where('status','==','em_andamento').get();
-        for(const doc of snapEm.docs){
-          const d=doc.data();
-          if(!d.criadoEm||!d.criadoEm.toDate) continue;
-          const elapsed=agora-d.criadoEm.toDate().getTime();
-          if(elapsed<TIMEOUT) continue;
-          // Only jogador1 finalizes the match (to avoid double writes)
-          if(d.jogador1?.uid!==currentUser.uid) continue;
-
-          console.log('🧹 Auto-cleaning stuck game:',doc.id);
-          const p1s=d.placar?.jogador1||0, p2s=d.placar?.jogador2||0;
-          const reembolso=d.valorAposta||2; // taxa paga
-          const premioSistema=d.premioSistema||4; // prêmio do sistema
-
-          if(p1s===p2s){
-            // Empate - reembolso da taxa para ambos
-            await db.collection('usuarios').doc(currentUser.uid).update({creditos:firebase.firestore.FieldValue.increment(reembolso)});
-            await db.collection('usuarios').doc(currentUser.uid).collection('extrato').doc().set({tipo:'entrada',valor:reembolso,descricao:'Pênaltis: empate por tempo (reembolso taxa)',data:firebase.firestore.FieldValue.serverTimestamp()});
-            const pendente=d.jogador2?.uid?{uid:d.jogador2.uid,valor:reembolso,tipo:'reembolso'}:null;
-            await db.collection('penaltis').doc(doc.id).update({status:'finalizado',vencedor:'empate_timeout',creditoPendente:pendente,j1Resgatado:true});
-          }else{
-            const vencedorUid=p1s>p2s?d.jogador1.uid:d.jogador2.uid;
-            // Prêmio do SISTEMA (não do adversário)
-            if(vencedorUid===currentUser.uid){
-              await db.collection('usuarios').doc(currentUser.uid).update({creditos:firebase.firestore.FieldValue.increment(premioSistema)});
-              await db.collection('usuarios').doc(currentUser.uid).collection('extrato').doc().set({tipo:'entrada',valor:premioSistema,descricao:'Pênaltis: prêmio Yellup por tempo (+'+premioSistema+')',data:firebase.firestore.FieldValue.serverTimestamp()});
-              await db.collection('penaltis').doc(doc.id).update({status:'finalizado',vencedor:vencedorUid,timeout:true,j1Resgatado:true});
-            }else{
-              await db.collection('penaltis').doc(doc.id).update({status:'finalizado',vencedor:vencedorUid,timeout:true,creditoPendente:{uid:vencedorUid,valor:premioSistema,tipo:'vitoria'},j1Resgatado:true});
-            }
-          }
+        for(const d of fontes.abertasMinhas){
+          const expMs=d.expiraEm?(d.expiraEm.toDate?d.expiraEm.toDate():new Date(d.expiraEm)).getTime()
+                     :(d.criadoEm?.toDate?d.criadoEm.toDate().getTime()+STALE_TIMEOUT:0);
+          if(!expMs||agora<expMs||limpezaPedida.has(d.id)) continue;
+          limpezaPedida.add(d.id);
+          console.log('🧹 Auto-canceling stale match:',d.id);
+          try{await chamar('cancelarPenaltiV2',{matchId:d.id});mudou=true}catch(e){console.warn('Expirar:',e.message)}
         }
 
-        // Clean stale aguardando matches (>5 min, refund creator = me)
-        const snapAg=await db.collection('penaltis').where('status','==','aguardando').get();
-        for(const doc of snapAg.docs){
-          const d=doc.data();
-          if(!d.criadoEm||!d.criadoEm.toDate) continue;
-          const elapsed=agora-d.criadoEm.toDate().getTime();
-          if(elapsed<STALE_TIMEOUT) continue;
-          if(d.jogador1?.uid!==currentUser.uid) continue;
-
-          console.log('🧹 Auto-canceling stale match:',doc.id);
-          const reembolso=d.valorAposta||2;
-          await db.collection('usuarios').doc(currentUser.uid).update({creditos:firebase.firestore.FieldValue.increment(reembolso)});
-          await db.collection('penaltis').doc(doc.id).update({status:'cancelado'});
-          await db.collection('usuarios').doc(currentUser.uid).collection('extrato').doc().set({tipo:'entrada',valor:reembolso,descricao:'Pênaltis: disputa expirada (reembolso taxa)',data:firebase.firestore.FieldValue.serverTimestamp()});
+        for(const d of [...fontes.ativasJ1,...fontes.ativasJ2]){
+          if(d.tipo==='treino') continue;
+          const t=d.iniciadoEm||d.criadoEm;
+          if(!t||!t.toDate) continue;
+          if(agora-t.toDate().getTime()<TIMEOUT||limpezaPedida.has(d.id)) continue;
+          limpezaPedida.add(d.id);
+          console.log('🧹 Auto-cleaning stuck game:',d.id);
+          try{await chamar('finalizarPenaltiTimeoutV2',{matchId:d.id,motivo:'timeout'});mudou=true}catch(e){console.warn('Timeout:',e.message)}
         }
 
-        // CLAIM PENDING CREDITS: check finalized games where I'm owed credits
-        await resgatarCreditos();
-
-        // Refresh credits display
-        const myDoc=await db.collection('usuarios').doc(currentUser.uid).get();
-        if(myDoc.exists){currentUserData=myDoc.data();document.getElementById('myCredits').textContent=(currentUserData.creditos||0).toLocaleString()}
+        if(mudou) await atualizarCreditos();
       }catch(e){console.error('Cleanup:',e)}
     }
 
-    // RESGATAR: claim pending credits from finalized games
+    // RESGATAR: só para partidas ANTIGAS que ficaram com crédito pendente.
+    // (As partidas novas são pagas direto pelo servidor.) Uma consulta por visita.
     async function resgatarCreditos(){
       try{
-        // Find games where I have pending credits
         const snap=await db.collection('penaltis').where('status','==','finalizado').where('creditoPendente.uid','==',currentUser.uid).get();
+        let mudou=false;
         for(const doc of snap.docs){
-          const d=doc.data();
-          const pendente=d.creditoPendente;
-          if(!pendente||pendente.uid!==currentUser.uid) continue;
-
-          console.log('💰 Claiming pending credits from:',doc.id,'valor:',pendente.valor);
-          await db.collection('usuarios').doc(currentUser.uid).update({creditos:firebase.firestore.FieldValue.increment(pendente.valor)});
-          const desc=pendente.tipo==='wo'?`Pênaltis: vitória por W.O. (+${pendente.valor})`:pendente.tipo==='reembolso'?`Pênaltis: empate por tempo (reembolso)`:`Pênaltis: vitória por tempo (+${pendente.valor})`;
-          await db.collection('usuarios').doc(currentUser.uid).collection('extrato').doc().set({tipo:'entrada',valor:pendente.valor,descricao:desc,data:firebase.firestore.FieldValue.serverTimestamp()});
-          // Clear the pending flag
-          await db.collection('penaltis').doc(doc.id).update({creditoPendente:firebase.firestore.FieldValue.delete()});
+          try{
+            const r=await chamar('resgatarPremioPenaltiV2',{matchId:doc.id});
+            console.log('💰 Claiming pending credits from:',doc.id,'valor:',r.valor);
+            mudou=true;
+          }catch(e){console.warn('Resgate:',e.message)}
         }
+        if(mudou) await atualizarCreditos();
       }catch(e){console.error('Resgate:',e)}
     }
 
@@ -785,28 +779,11 @@
     async function abandonarDisputa(id){
       if(!confirm('🏳️ Tem certeza? Você perderá sua taxa de entrada.')) return;
       try{
-        const doc=await db.collection('penaltis').doc(id).get();
-        const d=doc.data();
-        if(d.status!=='em_andamento'){showToast('❌ Partida não está em andamento');return}
-        const isP1=d.jogador1?.uid===currentUser.uid;
-        const vencedorUid=isP1?d.jogador2.uid:d.jogador1.uid;
-        const perdedorUid=currentUser.uid;
-        const premioSistema=d.premioSistema||4;
-        // Only update penaltis doc - credits will be claimed by winner on their next page load
-        await db.collection('penaltis').doc(id).update({
-          status:'finalizado',
-          vencedor:vencedorUid,
-          abandonou:perdedorUid,
-          creditoPendente:{uid:vencedorUid,valor:premioSistema,tipo:'wo'}
-        });
-        // Notify winner
-        const nomePerdedor=isP1?d.jogador1.nome:d.jogador2.nome;
-        try{
-          await db.collection('notificacoes').add({para:vencedorUid,tipo:'penalti_resultado',titulo:'🏆 Vitória por W.O.!',mensagem:`${nomePerdedor} abandonou! Prêmio Yellup: ${premioSistema} créditos.`,link:'penaltis.html',lida:false,data:firebase.firestore.FieldValue.serverTimestamp()});
-        }catch(e){console.warn('Notif:',e)}
+        await chamar('finalizarPenaltiTimeoutV2',{matchId:id,motivo:'abandono'});
         showToast('🏳️ Partida abandonada.');
+        if(historicoCarregado) carregarHistorico(true);
         renderCurrentTab();
-      }catch(e){console.error('Abandonar:',e);showToast('❌ Erro ao abandonar')}
+      }catch(e){console.error('Abandonar:',e);showToast(msgErro(e,'❌ Erro ao abandonar'))}
     }
 
     // ===== COMPARTILHAMENTO =====
