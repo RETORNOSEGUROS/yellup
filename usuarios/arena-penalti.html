@@ -863,11 +863,26 @@
     /* ======================================================
        ARENA 3D
     ====================================================== */
-    .stadium3d { background:#0b1626; }
-    .stadium3d canvas { display:block; width:100%; aspect-ratio:5/4; }
-    .stadium3d .goal-grid { right:auto; bottom:auto; gap:1px; }
-    .stadium3d .goal-zone { border:1px dashed rgba(255,255,255,0.22); border-radius:3px; }
-    .stadium3d.playing .goal-zone { border-color:transparent; }
+    .stadium.stadium3d { background:#0b1626; max-width:980px; }
+    .stadium3d canvas { display:block; width:100%; aspect-ratio:1/1; }
+    @media(min-width:640px) { .stadium3d canvas { aspect-ratio:16/9; } }
+    .stadium3d .goal-grid { right:auto; bottom:auto; gap:3px; transition:opacity 0.2s; }
+    .stadium3d .goal-zone,
+    .stadium3d .goal-zone:hover { background:rgba(255,204,0,0.22); border:2px solid rgba(255,214,10,0.8); border-radius:4px; }
+    .stadium3d .goal-zone .zone-label { opacity:0.9; color:#fff; }
+    @media(hover:hover) { .stadium3d .goal-zone:hover { background:rgba(46,213,115,0.40); border-color:#2ed573; } }
+    .stadium3d .goal-zone:active,
+    .stadium3d .goal-zone.selected { background:rgba(46,213,115,0.55); border-color:#2ed573; box-shadow:0 0 18px rgba(46,213,115,0.55); }
+    .stadium3d .goal-zone.selected .zone-label { color:#fff; }
+    .stadium3d.aguardando .goal-grid { opacity:0; pointer-events:none; }
+    .stadium3d.playing .goal-zone { background:transparent; border-color:transparent; box-shadow:none; pointer-events:none; }
+    .stadium3d.playing .goal-zone .zone-label { opacity:0; }
+    .stadium3d.playing .goal-zone.result-gol { background:rgba(46,213,115,0.3); border-color:var(--green); }
+    .stadium3d.playing .goal-zone.result-defesa { background:rgba(255,71,87,0.3); border-color:var(--red); }
+    .turn-timer { position:absolute; top:10px; left:50%; transform:translateX(-50%); z-index:12; padding:6px 16px; border-radius:999px;
+      background:rgba(7,11,16,0.85); border:2px solid var(--accent); color:#fff; font-weight:800; font-size:1.1em; pointer-events:none; }
+    .turn-timer.urgente { border-color:var(--red); color:var(--red); animation:dotPulse 0.6s ease-in-out infinite; }
+    #btnConfirm { display:none; }
     .arena3d-loading { position:absolute; left:0; right:0; bottom:10px; text-align:center; font-size:0.72em; color:rgba(255,255,255,0.75); pointer-events:none; text-shadow:0 1px 4px rgba(0,0,0,0.8); }
 
     @media(max-width:400px) {
@@ -918,6 +933,7 @@
   <div class="stadium stadium3d" id="stadium3d">
     <canvas id="arena3d"></canvas>
     <div class="arena3d-loading" id="arena3dLoading">Carregando estádio 3D…</div>
+    <div class="turn-timer" id="turnTimer" style="display:none"></div>
     <!-- 3x3 clickable grid, posicionado sobre o gol 3D -->
     <div class="goal-grid" id="goalGrid">
       <div class="goal-zone" data-zone="TL" onclick="selectZone('TL')"><span class="zone-label">↖</span><span class="zone-result"></span></div>
@@ -1572,6 +1588,7 @@
       var btnEl = document.getElementById('btnConfirm');
 
       // Reset visuals
+      document.getElementById('stadium3d').classList.remove('aguardando');
       resetGoalGrid();
       selectedZone = null;
       resetPlayers();
@@ -1583,6 +1600,9 @@
         btnEl.disabled = true;
         btnEl.textContent = 'Aguardando...';
         disableGoalGrid();
+        document.getElementById('stadium3d').classList.add('aguardando'); // não deixa a escolha visível na tela
+        document.getElementById('turnTimer').style.display = 'none';
+        vigiarAdversario(rodada);
       } else if (!minhaEscolha) {
         // My turn to choose — show turn overlay first, then enable grid
         disableGoalGrid(); // disable while overlay shows
@@ -1595,15 +1615,16 @@
             instrEl.textContent = iAmCobrador ? '💀 MORTE SÚBITA — Escolha onde CHUTAR!' : '💀 MORTE SÚBITA — Escolha onde DEFENDER!';
           } else if (iAmCobrador) {
             instrEl.className = 'instruction kick-mode';
-            instrEl.textContent = '⚽ Sua vez de CHUTAR! Escolha o canto';
+            instrEl.textContent = '⚽ Sua vez de CHUTAR! Toque no canto';
           } else {
             instrEl.className = 'instruction defend-mode';
-            instrEl.textContent = '🧤 Sua vez de DEFENDER! Escolha o canto';
+            instrEl.textContent = '🧤 Sua vez de DEFENDER! Toque no canto';
           }
           btnEl.disabled = true;
           btnEl.textContent = 'Selecione um quadrante';
           enableGoalGrid();
           showHeatmap(); // 📊 Mostrar tendências do adversário
+          iniciarRelogio(rodada); // ⏱ 10s para decidir
         });
         
         // Set instruction immediately (visible behind overlay)
@@ -1738,13 +1759,75 @@
     // ============================================================
     // ZONE SELECTION
     // ============================================================
+    // Clique/toque no quadrante já cobra ou defende (sem botão de confirmar)
     function selectZone(zone) {
-      selectedZone = zone;
-      document.querySelectorAll('.goal-zone').forEach(function(z) { z.classList.remove('selected'); });
-      document.querySelector('[data-zone="' + zone + '"]').classList.add('selected');
-      document.getElementById('btnConfirm').disabled = false;
-      document.getElementById('btnConfirm').textContent = 'Confirmar! ✅';
+      if (turno.enviado || isProcessing) return;
+      var cell = document.querySelector('[data-zone="' + zone + '"]');
+      if (!cell || cell.classList.contains('disabled')) return;
+      enviarEscolha(zone, true);
     }
+
+    // ============================================================
+    // ⏱ RELÓGIO DE DECISÃO (10s) + ESCOLHA RESERVA ALEATÓRIA
+    // ============================================================
+    var ZONAS = ['TL','TC','TR','ML','MC','MR','BL','BC','BR'];
+    var TEMPO_DECISAO_MS = 10000;        // tempo para escolher o canto
+    var TOLERANCIA_ADVERSARIO_MS = 15000; // espera pelo adversário antes de sortear por ele
+    var turno = { rodada: 0, prazo: 0, reserva: null, timer: null, enviado: false };
+    var vigia = { rodada: 0, timer: null };
+
+    function zonaAleatoria() {
+      var n;
+      try { var a = new Uint32Array(1); crypto.getRandomValues(a); n = a[0]; }
+      catch (e) { n = Math.floor(Math.random() * 4294967296); }
+      return ZONAS[n % ZONAS.length];
+    }
+
+    // Chamado quando a grade é liberada. A reserva é sorteada na hora e NUNCA aparece na tela.
+    function iniciarRelogio(rodada) {
+      if (turno.rodada === rodada) { atualizarRelogio(); return; }
+      clearInterval(turno.timer);
+      turno = { rodada: rodada, prazo: Date.now() + TEMPO_DECISAO_MS, reserva: zonaAleatoria(), timer: null, enviado: false };
+      turno.timer = setInterval(atualizarRelogio, 200);
+      atualizarRelogio();
+    }
+    function atualizarRelogio() {
+      var el = document.getElementById('turnTimer');
+      if (turno.enviado || !turno.rodada) { el.style.display = 'none'; return; }
+      var resta = turno.prazo - Date.now();
+      if (resta <= 0) { enviarEscolha(turno.reserva, false); return; }
+      el.textContent = '⏱ ' + Math.ceil(resta / 1000);
+      el.className = 'turn-timer' + (resta <= 3000 ? ' urgente' : '');
+      el.style.display = 'block';
+    }
+    function enviarEscolha(zone, manual) {
+      if (turno.enviado) return;
+      turno.enviado = true;
+      clearInterval(turno.timer);
+      document.getElementById('turnTimer').style.display = 'none';
+      selectedZone = zone;
+      if (manual) {
+        document.querySelectorAll('.goal-zone').forEach(function(z) { z.classList.remove('selected'); });
+        document.querySelector('[data-zone="' + zone + '"]').classList.add('selected');
+      }
+      confirmarEscolha();
+    }
+    // Se o adversário sumir (sem internet), sorteia o canto dele para a rodada não travar
+    function vigiarAdversario(rodada) {
+      if (vigia.rodada === rodada) return;
+      clearTimeout(vigia.timer);
+      vigia.rodada = rodada;
+      vigia.timer = setTimeout(function() {
+        try {
+          if (!matchData || matchData.status !== 'em_andamento' || (matchData.rodadaAtual || 1) !== rodada) return;
+          var outro = myRole === 'jogador1' ? 'jogador2' : 'jogador1';
+          if (matchData['escolha' + capitalize(outro)]) return;
+          var campo = {}; campo['escolha' + capitalize(outro)] = zonaAleatoria();
+          db.collection('penaltis').doc(matchId).update(campo).catch(function(e) { console.warn('Vigia:', e); });
+        } catch (e) { console.warn('Vigia:', e); }
+      }, TOLERANCIA_ADVERSARIO_MS);
+    }
+
     function enableGoalGrid() { document.querySelectorAll('.goal-zone').forEach(function(z) { z.classList.remove('disabled'); }); }
     function disableGoalGrid() { document.querySelectorAll('.goal-zone').forEach(function(z) { z.classList.add('disabled'); }); }
     function resetGoalGrid() {
@@ -1774,6 +1857,7 @@
         });
 
         disableGoalGrid();
+        setTimeout(function() { if (!isProcessing) document.getElementById('stadium3d').classList.add('aguardando'); }, 350);
         document.getElementById('instruction').className = 'instruction waiting';
         document.getElementById('instruction').innerHTML = '<span class="waiting-spinner"></span> Aguardando adversário...';
         btn.textContent = 'Aguardando...';
@@ -1786,6 +1870,10 @@
         console.error('Erro ao enviar escolha:', e);
         showToast('❌ Erro ao enviar escolha');
         btn.disabled = false;
+        // libera nova tentativa (manual ou automática em 3s)
+        turno.enviado = false; turno.prazo = Date.now() + 3000;
+        clearInterval(turno.timer); turno.timer = setInterval(atualizarRelogio, 200);
+        enableGoalGrid();
       }
     }
 
@@ -1844,7 +1932,11 @@
         function fim() { if (terminou) return; terminou = true; resolve(); }
 
         // Esconde as linhas da grade durante a cobrança
-        document.getElementById('stadium3d').classList.add('playing');
+        var palco = document.getElementById('stadium3d');
+        palco.classList.remove('aguardando');
+        palco.classList.add('playing');
+        document.querySelectorAll('.goal-zone').forEach(function(z) { z.classList.remove('selected'); });
+        document.getElementById('turnTimer').style.display = 'none';
 
         // Cobrança em 3D: corrida, chute, voo da bola e defesa/gol
         var jogada = null;
