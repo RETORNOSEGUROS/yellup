@@ -4969,145 +4969,447 @@ exports.migrarUsuariosV2 = functions.https.onCall(async (data, context) => {
 });
 
 // =====================================================
-// ⚽ PÊNALTIS V2 — TODA LÓGICA NO BACKEND
-// Migração de segurança: remove 33 escritas diretas do frontend
+// ⚽ PÊNALTIS V2 — TODA LÓGICA NO BACKEND (versão segura)
+//
+// O que mudou em relação à versão anterior deste bloco:
+//  • A escolha de canto NÃO fica mais no documento da partida. Ela vai para
+//    penaltis/{id}/privado/escolhas, que nenhum cliente consegue ler.
+//    O adversário só descobre o canto quando a rodada já foi resolvida.
+//  • A rodada é resolvida dentro de uma única transaction (sem corrida).
+//  • Aceita os 9 quadrantes que a arena usa (TL TC TR ML MC MR BL BC BR).
+//  • No treino, o bot escolhe no servidor (o cliente não vê nem grava nada).
+//  • forcarRodadaPenaltiV2: se o adversário sumir, o servidor sorteia o canto
+//    dele depois do prazo — quem confere o prazo é o servidor, não o cliente.
+//  • Timeout/abandono conferidos e pagos pelo servidor, uma única vez.
+//  • Limite diário próprio dos pênaltis, que se zera sozinho a cada dia.
 // =====================================================
 
+const cryptoPenalti = require('crypto');
+
 const CONFIG_PENALTI = {
-  taxaEntrada: 2,         // 2 créditos por pessoa (queimados)
-  premioSistema: 4,       // Vencedor recebe 4 créditos do sistema
-  xpTreino: 5,            // XP ganho no modo treino
-  expiracaoMinutos: 5,    // Tempo para aceitar convite
-  timeoutMinutos: 10,     // Inatividade = W.O.
-  rodadasNormais: 10,     // 5 cobranças cada = 10 rodadas
-  maxPvpDiaFree: 2        // Limite diário para free
+  taxaEntrada: 2,            // 2 créditos por pessoa (queimados)
+  premioSistema: 4,          // Vencedor recebe 4 créditos do sistema
+  xpTreino: 5,               // XP ganho no modo treino
+  expiracaoMinutos: 5,       // Tempo para aceitar convite
+  timeoutMinutos: 10,        // Duração máxima da partida
+  rodadasNormais: 10,        // 5 cobranças cada = 10 rodadas
+  maxPvpDiaFree: 2,          // Limite diário para free
+  prazoRodadaSeg: 24,        // animação + aviso de turno + 10s de decisão + folga
+  prazoPrimeiraRodadaSeg: 60, // 1ª rodada: tempo para os dois entrarem na arena
+  maxAusencias: 3            // rodadas seguidas sem escolher = W.O.
 };
+
+const ZONAS_PENALTI = ['TL', 'TC', 'TR', 'ML', 'MC', 'MR', 'BL', 'BC', 'BR'];
+const BOT_PENALTI = {
+  chute:  { TL: 16, TC: 8, TR: 16, ML: 10, MC: 6, MR: 10, BL: 14, BC: 6, BR: 14 },
+  defesa: { TL: 10, TC: 6, TR: 10, ML: 18, MC: 14, MR: 18, BL: 8, BC: 6, BR: 10 }
+};
+
+// ---------- helpers ----------
+
+function penaltiErro(code, msg) {
+  return new functions.https.HttpsError(code, msg);
+}
+
+function penaltiRefs(matchId) {
+  if (typeof matchId !== 'string' || !matchId || matchId.length > 64 || matchId.includes('/')) {
+    throw penaltiErro('invalid-argument', 'matchId inválido');
+  }
+  const matchRef = db.collection('penaltis').doc(matchId);
+  return { matchRef, segRef: matchRef.collection('privado').doc('escolhas') };
+}
+
+function penaltiZonaAleatoria() {
+  return ZONAS_PENALTI[cryptoPenalti.randomInt(ZONAS_PENALTI.length)];
+}
+
+function penaltiSorteioBot(tipo) {
+  const pesos = Object.entries(BOT_PENALTI[tipo]);
+  const total = pesos.reduce((s, [, w]) => s + w, 0);
+  let r = cryptoPenalti.randomInt(total);
+  for (const [zona, w] of pesos) {
+    if (r < w) return zona;
+    r -= w;
+  }
+  return 'MC';
+}
+
+function penaltiTexto(v, max) {
+  return (typeof v === 'string' || typeof v === 'number') ? String(v).slice(0, max) : null;
+}
+
+// Só aceita os campos conhecidos do time, como texto curto
+function penaltiTime(t) {
+  if (!t || typeof t !== 'object') return null;
+  const out = {};
+  ['id', 'nome', 'primaria', 'secundaria', 'terciaria', 'abreviacao'].forEach((k) => {
+    const v = penaltiTexto(t[k], 60);
+    if (v !== null) out[k] = v;
+  });
+  return Object.keys(out).length ? out : null;
+}
+
+function penaltiNome(userData) {
+  return userData.usuarioUnico || userData.usuario || userData.nome || 'Jogador';
+}
+
+function penaltiMillis(ts) {
+  if (!ts) return 0;
+  if (typeof ts.toMillis === 'function') return ts.toMillis();
+  if (ts instanceof Date) return ts.getTime();
+  const n = new Date(ts).getTime();
+  return isNaN(n) ? 0 : n;
+}
+
+function penaltiHoje() {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Sao_Paulo' }).format(new Date());
+}
+
+function penaltiTemPasse(userData) {
+  const passe = userData.passe || {};
+  if (!(passe.ativo || passe.temPasse) || !passe.tipo || passe.tipo === 'free') return false;
+  if (passe.dataExpiracao && penaltiMillis(passe.dataExpiracao) < Date.now()) return false;
+  return true;
+}
+
+function penaltiUsoHoje(userData) {
+  const l = userData.limitesDiarios || {};
+  return l.penaltisDia === penaltiHoje() ? (l.penaltisHoje || 0) : 0;
+}
+
+function penaltiChecarLimite(userData) {
+  if (penaltiTemPasse(userData)) return;
+  if (penaltiUsoHoje(userData) >= CONFIG_PENALTI.maxPvpDiaFree) {
+    throw penaltiErro('resource-exhausted',
+      'Limite diário atingido (' + CONFIG_PENALTI.maxPvpDiaFree + '/dia). Adquira um Passe para jogar ilimitado!');
+  }
+}
+
+function penaltiRole(match, uid) {
+  if (match.jogador1 && match.jogador1.uid === uid) return 'jogador1';
+  if (match.jogador2 && match.jogador2.uid === uid) return 'jogador2';
+  throw penaltiErro('permission-denied', 'Você não está nesta partida');
+}
+
+function penaltiEhBot(uid) {
+  return !uid || String(uid).startsWith('bot_');
+}
+
+function penaltiLog(tx, userId, tipo, valor, saldoAnterior, descricao, metadata) {
+  // logAtividadeBatch só usa .set(), que a transaction também tem
+  logAtividadeBatch(tx, userId, tipo, valor, saldoAnterior, descricao, metadata || {});
+}
+
+/**
+ * Calcula a rodada (função pura). Mesma regra de término que a arena sempre usou:
+ * 10 rodadas, fim antecipado quando não dá mais para alcançar, e morte súbita em pares.
+ */
+function penaltiCalcularRodada(match, escolhaJ1, escolhaJ2) {
+  const rodadaNum = match.rodadaAtual || 1;
+  const cobrador = (rodadaNum % 2 === 1) ? 'jogador1' : 'jogador2';
+  const goleiro = cobrador === 'jogador1' ? 'jogador2' : 'jogador1';
+  const chute = cobrador === 'jogador1' ? escolhaJ1 : escolhaJ2;
+  const defesa = goleiro === 'jogador1' ? escolhaJ1 : escolhaJ2;
+  const gol = chute !== defesa;
+
+  const rodadas = [...(match.rodadas || []), { rodada: rodadaNum, cobrador, goleiro, chute, defesa, gol }];
+  const placar = {
+    jogador1: (match.placar && match.placar.jogador1) || 0,
+    jogador2: (match.placar && match.placar.jogador2) || 0
+  };
+  if (gol) placar[cobrador]++;
+
+  const n = rodadas.length;
+  const normais = CONFIG_PENALTI.rodadasNormais;
+  const metade = normais / 2;
+  let vencedorRole = null;
+
+  if (n === normais && placar.jogador1 !== placar.jogador2) {
+    vencedorRole = placar.jogador1 > placar.jogador2 ? 'jogador1' : 'jogador2';
+  }
+  if (!vencedorRole && n >= 6 && n < normais) {
+    const restamJ1 = metade - Math.ceil(n / 2);
+    const restamJ2 = metade - Math.floor(n / 2);
+    if (placar.jogador1 > placar.jogador2 + restamJ2) vencedorRole = 'jogador1';
+    else if (placar.jogador2 > placar.jogador1 + restamJ1) vencedorRole = 'jogador2';
+  }
+  if (!vencedorRole && n > normais && n % 2 === 0 && placar.jogador1 !== placar.jogador2) {
+    vencedorRole = placar.jogador1 > placar.jogador2 ? 'jogador1' : 'jogador2';
+  }
+
+  return { rodadaNum, cobrador, goleiro, chute, defesa, gol, rodadas, placar, vencedorRole };
+}
+
+/**
+ * Encerra a partida dentro da transaction: grava o resultado e paga quem tem de ser pago.
+ * ATENÇÃO: faz leituras (saldos) — tem de ser chamada antes de qualquer escrita da transaction.
+ *   fim = { vencedorUid | null, empate: bool, extras: {...}, tipoLog, descLog }
+ */
+async function penaltiEncerrar(tx, matchRef, matchId, match, update, fim) {
+  const treino = match.tipo === 'treino';
+  const j1 = match.jogador1.uid;
+  const j2 = match.jogador2 && match.jogador2.uid;
+  const humanos = [j1, j2].filter((u) => !penaltiEhBot(u));
+
+  // leituras primeiro
+  const saldos = {};
+  if (!treino) {
+    for (const u of humanos) {
+      const s = await tx.get(db.collection('usuarios').doc(u));
+      saldos[u] = s.exists ? (s.data().creditos || 0) : null;
+    }
+  }
+
+  const final = Object.assign({}, update, fim.extras || {}, {
+    status: 'finalizado',
+    vencedor: fim.empate ? 'empate_timeout' : fim.vencedorUid,
+    finalizadoEm: admin.firestore.FieldValue.serverTimestamp(),
+    escolhaJogador1: null,
+    escolhaJogador2: null
+  });
+  if (update.rodadas) final.stats = computeStatsBackend(update.rodadas);
+  tx.update(matchRef, final);
+
+  if (treino) {
+    if (!penaltiEhBot(j1) && fim.darXp) {
+      tx.update(db.collection('usuarios').doc(j1), {
+        xp: admin.firestore.FieldValue.increment(CONFIG_PENALTI.xpTreino)
+      });
+    }
+    return;
+  }
+
+  const placar = update.placar || match.placar || { jogador1: 0, jogador2: 0 };
+
+  if (fim.empate) {
+    const reembolso = match.valorAposta || CONFIG_PENALTI.taxaEntrada;
+    for (const u of humanos) {
+      if (saldos[u] === null) continue;
+      tx.update(db.collection('usuarios').doc(u), {
+        creditos: admin.firestore.FieldValue.increment(reembolso),
+        'stats.totalPvpJogados': admin.firestore.FieldValue.increment(1)
+      });
+      penaltiLog(tx, u, 'reembolso_penalti', reembolso, saldos[u],
+        'Pênaltis: empate por tempo (reembolso taxa)', { matchId });
+    }
+    return;
+  }
+
+  const premio = match.premioSistema || CONFIG_PENALTI.premioSistema;
+  for (const u of humanos) {
+    if (saldos[u] === null) continue;
+    const dados = { 'stats.totalPvpJogados': admin.firestore.FieldValue.increment(1) };
+    if (u === fim.vencedorUid) {
+      dados.creditos = admin.firestore.FieldValue.increment(premio);
+      dados['stats.totalPvpVitorias'] = admin.firestore.FieldValue.increment(1);
+    }
+    tx.update(db.collection('usuarios').doc(u), dados);
+  }
+  if (!penaltiEhBot(fim.vencedorUid) && saldos[fim.vencedorUid] !== null) {
+    penaltiLog(tx, fim.vencedorUid, 'penalti_vitoria', premio, saldos[fim.vencedorUid],
+      fim.descLog || `Pênaltis: vitória! (+${premio} créditos)`, { matchId, placar });
+  }
+
+  // Notificação
+  if (fim.notificar && !penaltiEhBot(fim.notificar.para)) {
+    tx.set(db.collection('notificacoes').doc(), {
+      para: fim.notificar.para,
+      tipo: 'penalti_resultado',
+      titulo: fim.notificar.titulo,
+      mensagem: fim.notificar.mensagem,
+      link: 'penaltis.html',
+      lida: false,
+      data: admin.firestore.FieldValue.serverTimestamp()
+    });
+  }
+}
+
+/**
+ * Resolve a rodada dentro da transaction. `esc` = { jogador1, jogador2 } já completos.
+ * `ausente` = role de quem teve o canto sorteado pelo servidor (ou null).
+ * Tem de ser chamada antes de qualquer escrita da transaction.
+ */
+async function penaltiResolver(tx, refs, matchId, match, esc, ausente) {
+  const r = penaltiCalcularRodada(match, esc.jogador1, esc.jogador2);
+  const aus = {
+    jogador1: ausente === 'jogador1' ? ((match.ausencias && match.ausencias.jogador1) || 0) + 1 : 0,
+    jogador2: ausente === 'jogador2' ? ((match.ausencias && match.ausencias.jogador2) || 0) + 1 : 0
+  };
+
+  const update = {
+    rodadas: r.rodadas,
+    placar: r.placar,
+    rodadaAtual: r.rodadas.length + 1,
+    rodadaInicioEm: admin.firestore.FieldValue.serverTimestamp(),
+    ausencias: aus
+  };
+
+  let status = 'em_andamento';
+  let vencedorUid = null;
+  const nomeDe = (role) => (match[role] && match[role].nome) || 'Jogador';
+
+  if (r.vencedorRole) {
+    status = 'finalizado';
+    vencedorUid = match[r.vencedorRole].uid;
+    const perdedorRole = r.vencedorRole === 'jogador1' ? 'jogador2' : 'jogador1';
+    await penaltiEncerrar(tx, refs.matchRef, matchId, match, update, {
+      vencedorUid,
+      darXp: true,
+      notificar: {
+        para: match[perdedorRole].uid,
+        titulo: '⚽ Resultado Pênaltis',
+        mensagem: `Perdeu para ${nomeDe(r.vencedorRole)} (${r.placar.jogador1}×${r.placar.jogador2}). Taxa: -${match.valorAposta || CONFIG_PENALTI.taxaEntrada} créditos`
+      }
+    });
+  } else if (ausente && aus[ausente] >= CONFIG_PENALTI.maxAusencias && match.tipo !== 'treino') {
+    // Sumiu por várias rodadas seguidas → W.O.
+    status = 'finalizado';
+    const presente = ausente === 'jogador1' ? 'jogador2' : 'jogador1';
+    vencedorUid = match[presente].uid;
+    const premio = match.premioSistema || CONFIG_PENALTI.premioSistema;
+    await penaltiEncerrar(tx, refs.matchRef, matchId, match, update, {
+      vencedorUid,
+      extras: { abandonou: match[ausente].uid, motivoFim: 'ausencia' },
+      descLog: `Pênaltis: vitória por W.O. (+${premio})`,
+      notificar: {
+        para: match[ausente].uid,
+        titulo: '⚽ Resultado Pênaltis',
+        mensagem: `Você ficou ausente e perdeu por W.O. para ${nomeDe(presente)}.`
+      }
+    });
+  } else {
+    tx.update(refs.matchRef, update);
+  }
+
+  // Zera as escolhas privadas para a próxima rodada
+  tx.set(refs.segRef, { rodada: r.rodadas.length + 1, jogador1: null, jogador2: null });
+
+  return {
+    rodada: r.rodadaNum, cobrador: r.cobrador, chute: r.chute, defesa: r.defesa,
+    gol: r.gol, placar: r.placar, status, vencedor: vencedorUid
+  };
+}
+
+function penaltiEscolhasDaRodada(segSnap, rodada) {
+  if (segSnap.exists) {
+    const d = segSnap.data();
+    if (d.rodada === rodada) return { rodada, jogador1: d.jogador1 || null, jogador2: d.jogador2 || null };
+  }
+  return { rodada, jogador1: null, jogador2: null };
+}
+
+// ---------- funções ----------
 
 /**
  * CRIAR PÊNALTI V2 — Desafio PvP
  * Recebe: { desafiadoUid, desafiadoNome, time: { id, nome, primaria, secundaria, terciaria, abreviacao } }
  */
 exports.criarPenaltiV2 = functions.https.onCall(async (data, context) => {
-  if (!context.auth) throw new functions.https.HttpsError('unauthenticated', 'Faça login');
+  if (!context.auth) throw penaltiErro('unauthenticated', 'Faça login');
   const uid = context.auth.uid;
+  data = data || {};
 
-  // 1. Buscar dados do criador
-  const userDoc = await db.collection('usuarios').doc(uid).get();
-  if (!userDoc.exists) throw new functions.https.HttpsError('not-found', 'Usuário não encontrado');
-  const userData = userDoc.data();
-  const creditos = userData.creditos || 0;
-
-  // 2. Verificar créditos
-  if (creditos < CONFIG_PENALTI.taxaEntrada) {
-    throw new functions.https.HttpsError('failed-precondition', 'Créditos insuficientes (precisa de 2 💎)');
+  const desafiadoUid = penaltiTexto(data.desafiadoUid, 128);
+  if (desafiadoUid && desafiadoUid === uid) {
+    throw penaltiErro('invalid-argument', 'Você não pode desafiar a si mesmo');
   }
 
-  // 3. Verificar limite diário
-  const passe = userData.passe || { tipo: 'free', ativo: false };
-  const tipoPasse = (passe.ativo && passe.tipo !== 'free') ? passe.tipo : 'free';
-  if (tipoPasse === 'free') {
-    const limites = userData.limitesDiarios || {};
-    const pvpHoje = limites.pvpHoje || 0;
-    if (pvpHoje >= CONFIG_PENALTI.maxPvpDiaFree) {
-      throw new functions.https.HttpsError('resource-exhausted', 'Limite diário de PvP atingido (2/dia). Adquira um Passe para jogar ilimitado!');
-    }
-  }
-
-  // 4. Verificar se já tem disputa aberta
+  // Só 1 disputa aberta por vez
   const abertas = await db.collection('penaltis')
     .where('jogador1.uid', '==', uid)
     .where('status', '==', 'aguardando')
     .limit(1).get();
   if (!abertas.empty) {
-    throw new functions.https.HttpsError('already-exists', 'Você já tem uma disputa aberta. Cancele antes de criar outra.');
+    throw penaltiErro('already-exists', 'Você já tem uma disputa aberta. Cancele antes de criar outra.');
   }
 
-  // 5. Montar jogador1
-  const nome = userData.usuarioUnico || userData.usuario || userData.nome || 'Jogador';
-  const j1 = { uid, nome, avatarUrl: userData.avatarUrl || null };
-  if (data.time) j1.time = data.time;
+  const userRef = db.collection('usuarios').doc(uid);
+  const matchRef = db.collection('penaltis').doc();
+  const time = penaltiTime(data.time);
 
-  // 6. Executar em batch atômico
-  const batch = db.batch();
-  const saldoAnterior = creditos;
+  const saldo = await db.runTransaction(async (tx) => {
+    const userDoc = await tx.get(userRef);
+    if (!userDoc.exists) throw penaltiErro('not-found', 'Usuário não encontrado');
+    const userData = userDoc.data();
+    const creditos = userData.creditos || 0;
+    if (creditos < CONFIG_PENALTI.taxaEntrada) {
+      throw penaltiErro('failed-precondition', 'Créditos insuficientes (precisa de 2 💎)');
+    }
+    penaltiChecarLimite(userData);
 
-  // Debitar créditos
-  batch.update(db.collection('usuarios').doc(uid), {
-    creditos: admin.firestore.FieldValue.increment(-CONFIG_PENALTI.taxaEntrada),
-    'limitesDiarios.pvpHoje': admin.firestore.FieldValue.increment(1)
+    const nome = penaltiNome(userData);
+    const j1 = { uid, nome, avatarUrl: userData.avatarUrl || null };
+    if (time) j1.time = time;
+
+    tx.update(userRef, {
+      creditos: admin.firestore.FieldValue.increment(-CONFIG_PENALTI.taxaEntrada),
+      'limitesDiarios.penaltisDia': penaltiHoje(),
+      'limitesDiarios.penaltisHoje': penaltiUsoHoje(userData) + 1,
+      'limitesDiarios.pvpHoje': admin.firestore.FieldValue.increment(1)
+    });
+
+    const matchData = {
+      jogador1: j1,
+      jogador2: null,
+      status: 'aguardando',
+      tipo: 'pvp',
+      valorAposta: CONFIG_PENALTI.taxaEntrada,
+      premioSistema: CONFIG_PENALTI.premioSistema,
+      modeloV2: true,
+      seguro: true,
+      rodadaAtual: 1,
+      rodadas: [],
+      placar: { jogador1: 0, jogador2: 0 },
+      escolhaJogador1: null,
+      escolhaJogador2: null,
+      vencedor: null,
+      criadoEm: admin.firestore.FieldValue.serverTimestamp(),
+      expiraEm: new Date(Date.now() + CONFIG_PENALTI.expiracaoMinutos * 60 * 1000)
+    };
+    if (desafiadoUid) {
+      matchData.desafiadoUid = desafiadoUid;
+      matchData.desafiadoNome = penaltiTexto(data.desafiadoNome, 60) || 'Jogador';
+    }
+    tx.set(matchRef, matchData);
+
+    penaltiLog(tx, uid, 'penalti_entrada', -CONFIG_PENALTI.taxaEntrada, creditos,
+      'Pênaltis: taxa de entrada (queimada)', { matchId: matchRef.id });
+
+    if (desafiadoUid) {
+      tx.set(db.collection('notificacoes').doc(), {
+        para: desafiadoUid,
+        de: uid,
+        tipo: 'desafio_penalti',
+        titulo: '⚽ Desafio de Pênaltis!',
+        mensagem: `${nome} te desafiou para pênaltis! 🎟️ Taxa: 2 créditos • 🏆 Prêmio: 4 créditos`,
+        link: 'penaltis.html',
+        lida: false,
+        data: admin.firestore.FieldValue.serverTimestamp()
+      });
+    }
+    return creditos;
   });
 
-  // Criar match
-  const matchRef = db.collection('penaltis').doc();
-  const matchData = {
-    jogador1: j1,
-    jogador2: null,
-    status: 'aguardando',
-    tipo: 'pvp',
-    valorAposta: CONFIG_PENALTI.taxaEntrada,
-    premioSistema: CONFIG_PENALTI.premioSistema,
-    modeloV2: true,
-    rodadaAtual: 1,
-    rodadas: [],
-    placar: { jogador1: 0, jogador2: 0 },
-    escolhaJogador1: null,
-    escolhaJogador2: null,
-    vencedor: null,
-    criadoEm: admin.firestore.FieldValue.serverTimestamp(),
-    expiraEm: new Date(Date.now() + CONFIG_PENALTI.expiracaoMinutos * 60 * 1000)
-  };
-
-  // Se desafio direto
-  if (data.desafiadoUid) {
-    matchData.desafiadoUid = data.desafiadoUid;
-    matchData.desafiadoNome = data.desafiadoNome || 'Jogador';
-  }
-
-  batch.set(matchRef, matchData);
-
-  // Log de atividade
-  logAtividadeBatch(batch, uid, 'penalti_entrada', -CONFIG_PENALTI.taxaEntrada, saldoAnterior,
-    'Pênaltis: taxa de entrada (queimada)', { matchId: matchRef.id });
-
-  // Notificação para o desafiado
-  if (data.desafiadoUid) {
-    const notifRef = db.collection('notificacoes').doc();
-    batch.set(notifRef, {
-      para: data.desafiadoUid,
-      de: uid,
-      tipo: 'desafio_penalti',
-      titulo: '⚽ Desafio de Pênaltis!',
-      mensagem: `${nome} te desafiou para pênaltis! 🎟️ Taxa: 2 créditos • 🏆 Prêmio: 4 créditos`,
-      link: 'penaltis.html',
-      lida: false,
-      data: admin.firestore.FieldValue.serverTimestamp()
-    });
-  }
-
-  await batch.commit();
   console.log(`⚽ Pênalti criado: ${matchRef.id} por ${uid}`);
-
-  return {
-    matchId: matchRef.id,
-    creditosRestantes: saldoAnterior - CONFIG_PENALTI.taxaEntrada
-  };
+  return { matchId: matchRef.id, creditosRestantes: saldo - CONFIG_PENALTI.taxaEntrada };
 });
 
 /**
  * CRIAR TREINO PÊNALTI V2 — Contra Bot (sem custo)
- * Recebe: { time: { id, nome, primaria, secundaria, terciaria, abreviacao } }
+ * Recebe: { time: {...} }
  */
 exports.criarTreinoPenaltiV2 = functions.https.onCall(async (data, context) => {
-  if (!context.auth) throw new functions.https.HttpsError('unauthenticated', 'Faça login');
+  if (!context.auth) throw penaltiErro('unauthenticated', 'Faça login');
   const uid = context.auth.uid;
+  data = data || {};
 
   const userDoc = await db.collection('usuarios').doc(uid).get();
-  if (!userDoc.exists) throw new functions.https.HttpsError('not-found', 'Usuário não encontrado');
+  if (!userDoc.exists) throw penaltiErro('not-found', 'Usuário não encontrado');
   const userData = userDoc.data();
-  const nome = userData.usuarioUnico || userData.usuario || userData.nome || 'Jogador';
 
-  const j1 = { uid, nome, avatarUrl: userData.avatarUrl || null };
-  if (data.time) j1.time = data.time;
+  const j1 = { uid, nome: penaltiNome(userData), avatarUrl: userData.avatarUrl || null };
+  const time = penaltiTime(data.time);
+  if (time) j1.time = time;
 
   const matchRef = db.collection('penaltis').doc();
   await matchRef.set({
@@ -5118,13 +5420,16 @@ exports.criarTreinoPenaltiV2 = functions.https.onCall(async (data, context) => {
     valorAposta: 0,
     premioSistema: 0,
     modeloV2: true,
+    seguro: true,
     rodadaAtual: 1,
     rodadas: [],
     placar: { jogador1: 0, jogador2: 0 },
     escolhaJogador1: null,
     escolhaJogador2: null,
     vencedor: null,
-    criadoEm: admin.firestore.FieldValue.serverTimestamp()
+    criadoEm: admin.firestore.FieldValue.serverTimestamp(),
+    iniciadoEm: admin.firestore.FieldValue.serverTimestamp(),
+    rodadaInicioEm: admin.firestore.FieldValue.serverTimestamp()
   });
 
   console.log(`🤖 Treino pênalti criado: ${matchRef.id} por ${uid}`);
@@ -5133,507 +5438,319 @@ exports.criarTreinoPenaltiV2 = functions.https.onCall(async (data, context) => {
 
 /**
  * ACEITAR PÊNALTI V2
- * Recebe: { matchId, time: { id, nome, primaria, secundaria, terciaria, abreviacao } }
+ * Recebe: { matchId, time: {...} }
  */
 exports.aceitarPenaltiV2 = functions.https.onCall(async (data, context) => {
-  if (!context.auth) throw new functions.https.HttpsError('unauthenticated', 'Faça login');
+  if (!context.auth) throw penaltiErro('unauthenticated', 'Faça login');
   const uid = context.auth.uid;
-  const { matchId } = data;
-  if (!matchId) throw new functions.https.HttpsError('invalid-argument', 'matchId obrigatório');
+  data = data || {};
+  const { matchRef } = penaltiRefs(data.matchId);
+  const matchId = data.matchId;
+  const userRef = db.collection('usuarios').doc(uid);
+  const time = penaltiTime(data.time);
 
-  // 1. Buscar match e validar
-  const matchDoc = await db.collection('penaltis').doc(matchId).get();
-  if (!matchDoc.exists) throw new functions.https.HttpsError('not-found', 'Partida não encontrada');
-  const match = matchDoc.data();
+  const saldo = await db.runTransaction(async (tx) => {
+    const matchDoc = await tx.get(matchRef);
+    if (!matchDoc.exists) throw penaltiErro('not-found', 'Partida não encontrada');
+    const match = matchDoc.data();
 
-  if (match.status !== 'aguardando') {
-    throw new functions.https.HttpsError('failed-precondition', 'Partida não está aguardando');
-  }
-  if (match.jogador1.uid === uid) {
-    throw new functions.https.HttpsError('failed-precondition', 'Não pode aceitar sua própria partida');
-  }
-  if (match.desafiadoUid && match.desafiadoUid !== uid) {
-    throw new functions.https.HttpsError('permission-denied', 'Este desafio é para outro jogador');
-  }
-
-  // 2. Verificar créditos
-  const userDoc = await db.collection('usuarios').doc(uid).get();
-  const userData = userDoc.data();
-  const creditos = userData.creditos || 0;
-  if (creditos < CONFIG_PENALTI.taxaEntrada) {
-    throw new functions.https.HttpsError('failed-precondition', 'Créditos insuficientes (precisa de 2 💎)');
-  }
-
-  // 3. Verificar limite diário
-  const passe = userData.passe || { tipo: 'free', ativo: false };
-  const tipoPasse = (passe.ativo && passe.tipo !== 'free') ? passe.tipo : 'free';
-  if (tipoPasse === 'free') {
-    const pvpHoje = (userData.limitesDiarios || {}).pvpHoje || 0;
-    if (pvpHoje >= CONFIG_PENALTI.maxPvpDiaFree) {
-      throw new functions.https.HttpsError('resource-exhausted', 'Limite diário de PvP atingido');
+    if (match.status !== 'aguardando') {
+      throw penaltiErro('failed-precondition', 'Este desafio já foi aceito ou encerrado');
     }
-  }
+    if (match.jogador1.uid === uid) {
+      throw penaltiErro('failed-precondition', 'Não pode aceitar sua própria partida');
+    }
+    if (match.desafiadoUid && match.desafiadoUid !== uid) {
+      throw penaltiErro('permission-denied', 'Este desafio é para outro jogador');
+    }
+    if (match.expiraEm && penaltiMillis(match.expiraEm) < Date.now()) {
+      throw penaltiErro('deadline-exceeded', 'Este desafio expirou');
+    }
 
-  // 4. Montar jogador2 e executar batch
-  const nome = userData.usuarioUnico || userData.usuario || userData.nome || 'Jogador';
-  const j2 = { uid, nome, avatarUrl: userData.avatarUrl || null };
-  if (data.time) j2.time = data.time;
+    const userDoc = await tx.get(userRef);
+    if (!userDoc.exists) throw penaltiErro('not-found', 'Usuário não encontrado');
+    const userData = userDoc.data();
+    const creditos = userData.creditos || 0;
+    if (creditos < CONFIG_PENALTI.taxaEntrada) {
+      throw penaltiErro('failed-precondition', 'Créditos insuficientes (precisa de 2 💎)');
+    }
+    penaltiChecarLimite(userData);
 
-  const batch = db.batch();
-  const saldoAnterior = creditos;
+    const j2 = { uid, nome: penaltiNome(userData), avatarUrl: userData.avatarUrl || null };
+    if (time) j2.time = time;
 
-  batch.update(db.collection('usuarios').doc(uid), {
-    creditos: admin.firestore.FieldValue.increment(-CONFIG_PENALTI.taxaEntrada),
-    'limitesDiarios.pvpHoje': admin.firestore.FieldValue.increment(1)
+    tx.update(userRef, {
+      creditos: admin.firestore.FieldValue.increment(-CONFIG_PENALTI.taxaEntrada),
+      'limitesDiarios.penaltisDia': penaltiHoje(),
+      'limitesDiarios.penaltisHoje': penaltiUsoHoje(userData) + 1,
+      'limitesDiarios.pvpHoje': admin.firestore.FieldValue.increment(1)
+    });
+    tx.update(matchRef, {
+      jogador2: j2,
+      status: 'em_andamento',
+      seguro: true,
+      iniciadoEm: admin.firestore.FieldValue.serverTimestamp(),
+      rodadaInicioEm: admin.firestore.FieldValue.serverTimestamp(),
+      ausencias: { jogador1: 0, jogador2: 0 }
+    });
+    penaltiLog(tx, uid, 'penalti_entrada', -CONFIG_PENALTI.taxaEntrada, creditos,
+      'Pênaltis: taxa de entrada (queimada)', { matchId });
+    return creditos;
   });
 
-  batch.update(db.collection('penaltis').doc(matchId), {
-    jogador2: j2,
-    status: 'em_andamento'
-  });
-
-  logAtividadeBatch(batch, uid, 'penalti_entrada', -CONFIG_PENALTI.taxaEntrada, saldoAnterior,
-    'Pênaltis: taxa de entrada (queimada)', { matchId });
-
-  await batch.commit();
   console.log(`⚽ Pênalti aceito: ${matchId} por ${uid}`);
-
-  return {
-    success: true,
-    creditosRestantes: saldoAnterior - CONFIG_PENALTI.taxaEntrada
-  };
+  return { success: true, creditosRestantes: saldo - CONFIG_PENALTI.taxaEntrada };
 });
 
 /**
- * CANCELAR PÊNALTI V2 — Só o criador, só se aguardando
+ * CANCELAR PÊNALTI V2 — Só o criador, só se aguardando (também usado quando o convite expira)
  * Recebe: { matchId }
  */
 exports.cancelarPenaltiV2 = functions.https.onCall(async (data, context) => {
-  if (!context.auth) throw new functions.https.HttpsError('unauthenticated', 'Faça login');
+  if (!context.auth) throw penaltiErro('unauthenticated', 'Faça login');
   const uid = context.auth.uid;
-  const { matchId } = data;
+  data = data || {};
+  const { matchRef } = penaltiRefs(data.matchId);
+  const matchId = data.matchId;
+  const userRef = db.collection('usuarios').doc(uid);
 
-  const matchDoc = await db.collection('penaltis').doc(matchId).get();
-  if (!matchDoc.exists) throw new functions.https.HttpsError('not-found', 'Partida não encontrada');
-  const match = matchDoc.data();
+  const r = await db.runTransaction(async (tx) => {
+    const matchDoc = await tx.get(matchRef);
+    if (!matchDoc.exists) throw penaltiErro('not-found', 'Partida não encontrada');
+    const match = matchDoc.data();
+    if (match.jogador1.uid !== uid) throw penaltiErro('permission-denied', 'Só o criador pode cancelar');
+    if (match.status !== 'aguardando') {
+      throw penaltiErro('failed-precondition', 'Partida já iniciou, não pode cancelar');
+    }
 
-  if (match.jogador1.uid !== uid) {
-    throw new functions.https.HttpsError('permission-denied', 'Só o criador pode cancelar');
-  }
-  if (match.status !== 'aguardando') {
-    throw new functions.https.HttpsError('failed-precondition', 'Partida já iniciou, não pode cancelar');
-  }
+    const userDoc = await tx.get(userRef);
+    const userData = userDoc.exists ? userDoc.data() : {};
+    const saldoAnterior = userData.creditos || 0;
+    const reembolso = match.valorAposta || CONFIG_PENALTI.taxaEntrada;
 
-  const reembolso = match.valorAposta || CONFIG_PENALTI.taxaEntrada;
-  const userDoc = await db.collection('usuarios').doc(uid).get();
-  const saldoAnterior = (userDoc.data()?.creditos) || 0;
-
-  const batch = db.batch();
-
-  batch.update(db.collection('usuarios').doc(uid), {
-    creditos: admin.firestore.FieldValue.increment(reembolso)
+    const dados = { creditos: admin.firestore.FieldValue.increment(reembolso) };
+    // Devolve também a vaga do limite diário, se a disputa era de hoje
+    const uso = penaltiUsoHoje(userData);
+    if (uso > 0) dados['limitesDiarios.penaltisHoje'] = uso - 1;
+    tx.update(userRef, dados);
+    tx.delete(matchRef);
+    penaltiLog(tx, uid, 'reembolso_penalti', reembolso, saldoAnterior,
+      'Pênaltis: cancelada (reembolso taxa)', { matchId });
+    return { saldoAnterior, reembolso };
   });
 
-  batch.delete(db.collection('penaltis').doc(matchId));
-
-  logAtividadeBatch(batch, uid, 'reembolso_penalti', reembolso, saldoAnterior,
-    'Pênaltis: cancelada (reembolso taxa)', { matchId });
-
-  await batch.commit();
-  console.log(`❌ Pênalti cancelado: ${matchId}, reembolso ${reembolso} para ${uid}`);
-
-  return { success: true, creditosRestantes: saldoAnterior + reembolso };
+  console.log(`❌ Pênalti cancelado: ${matchId}, reembolso ${r.reembolso} para ${uid}`);
+  return { success: true, creditosRestantes: r.saldoAnterior + r.reembolso };
 });
 
 /**
- * COBRAR PÊNALTI V2 — Registra escolha de canto (chute ou defesa)
- * Recebe: { matchId, escolha: 'AE'|'AC'|'AD'|'BE'|'BC'|'BD' }
- * Escolhas: Alto-Esquerdo, Alto-Centro, Alto-Direito, Baixo-Esquerdo, Baixo-Centro, Baixo-Direito
+ * COBRAR PÊNALTI V2 — Registra a escolha de canto (chute ou defesa)
+ * Recebe: { matchId, escolha: 'TL'|'TC'|'TR'|'ML'|'MC'|'MR'|'BL'|'BC'|'BR' }
+ * A escolha fica em penaltis/{id}/privado/escolhas (ninguém lê pelo cliente).
+ * Quando os dois já escolheram, a rodada é resolvida na mesma transaction.
  */
 exports.cobrarPenaltiV2 = functions.https.onCall(async (data, context) => {
-  if (!context.auth) throw new functions.https.HttpsError('unauthenticated', 'Faça login');
+  if (!context.auth) throw penaltiErro('unauthenticated', 'Faça login');
   const uid = context.auth.uid;
-  const { matchId, escolha } = data;
-
-  if (!matchId || !escolha) {
-    throw new functions.https.HttpsError('invalid-argument', 'matchId e escolha obrigatórios');
+  data = data || {};
+  const escolha = data.escolha;
+  if (!ZONAS_PENALTI.includes(escolha)) {
+    throw penaltiErro('invalid-argument', 'Canto inválido');
   }
+  const refs = penaltiRefs(data.matchId);
+  const matchId = data.matchId;
 
-  const cantosValidos = ['AE', 'AC', 'AD', 'BE', 'BC', 'BD',
-                         'TE', 'TC', 'TD', 'ME', 'MC', 'MD'];
-  if (!cantosValidos.includes(escolha)) {
-    throw new functions.https.HttpsError('invalid-argument', 'Canto inválido: ' + escolha);
-  }
-
-  const matchRef = db.collection('penaltis').doc(matchId);
-
-  // ✅ SEGURANÇA: Usar transaction para evitar race condition
-  // Sem transaction, dois jogadores simultâneos poderiam ambos ler escolhaOutro=null,
-  // gravar suas escolhas, e nenhum chamar resolverRodadaBackend (rodada trava).
-  const transactionResult = await db.runTransaction(async (transaction) => {
-    const matchDoc = await transaction.get(matchRef);
-    if (!matchDoc.exists) throw new functions.https.HttpsError('not-found', 'Partida não encontrada');
+  return db.runTransaction(async (tx) => {
+    const matchDoc = await tx.get(refs.matchRef);
+    if (!matchDoc.exists) throw penaltiErro('not-found', 'Partida não encontrada');
     const match = matchDoc.data();
-
     if (match.status !== 'em_andamento') {
-      throw new functions.https.HttpsError('failed-precondition', 'Partida não está em andamento');
+      throw penaltiErro('failed-precondition', 'Partida não está em andamento');
     }
-
-    // Determinar role do jogador
-    let myRole;
-    if (match.jogador1.uid === uid) myRole = 'jogador1';
-    else if (match.jogador2.uid === uid) myRole = 'jogador2';
-    else throw new functions.https.HttpsError('permission-denied', 'Você não está nesta partida');
-
-    // Verificar se já escolheu nesta rodada
-    const campoEscolha = 'escolha' + myRole.charAt(0).toUpperCase() + myRole.slice(1);
-    if (match[campoEscolha]) {
-      throw new functions.https.HttpsError('already-exists', 'Você já fez sua escolha nesta rodada');
-    }
-
-    // Verificar se o outro já escolheu (DENTRO da transaction = leitura consistente)
+    const myRole = penaltiRole(match, uid);
     const outroRole = myRole === 'jogador1' ? 'jogador2' : 'jogador1';
-    const campoOutro = 'escolha' + outroRole.charAt(0).toUpperCase() + outroRole.slice(1);
-    const escolhaOutro = match[campoOutro];
+    const rodada = match.rodadaAtual || 1;
 
-    // Registrar escolha dentro da transaction
-    transaction.update(matchRef, { [campoEscolha]: escolha });
+    const segDoc = await tx.get(refs.segRef);
+    const esc = penaltiEscolhasDaRodada(segDoc, rodada);
 
-    return { escolhaOutro, myRole, match };
+    // Já escolheu nesta rodada: não troca (resposta idempotente)
+    if (esc[myRole]) {
+      return { registrado: true, jaEscolhido: true, ambosEscolheram: false, rodada };
+    }
+    esc[myRole] = escolha;
+
+    // Treino: o bot escolhe aqui no servidor
+    if (match.tipo === 'treino' && penaltiEhBot(match[outroRole].uid)) {
+      const cobrador = (rodada % 2 === 1) ? 'jogador1' : 'jogador2';
+      esc[outroRole] = penaltiSorteioBot(cobrador === outroRole ? 'chute' : 'defesa');
+    }
+
+    if (esc.jogador1 && esc.jogador2) {
+      const resultado = await penaltiResolver(tx, refs, matchId, match, esc, null);
+      return { registrado: true, ambosEscolheram: true, rodada, resultado };
+    }
+
+    tx.set(refs.segRef, esc);
+    return { registrado: true, ambosEscolheram: false, rodada };
   });
-
-  // Se ambos escolheram, resolver rodada (fora da transaction para evitar conflitos de escrita)
-  let resultado = null;
-  if (transactionResult.escolhaOutro) {
-    resultado = await resolverRodadaBackend(
-      matchId, transactionResult.match, 
-      escolha, transactionResult.escolhaOutro, 
-      transactionResult.myRole
-    );
-  }
-
-  return {
-    registrado: true,
-    ambosEscolheram: !!transactionResult.escolhaOutro,
-    resultado
-  };
 });
 
 /**
- * RESOLVER RODADA — Lógica interna (não exportada)
+ * FORÇAR RODADA V2 — o adversário não escolheu dentro do prazo
+ * Recebe: { matchId }
+ * Só vale para quem já escolheu. O servidor confere o prazo; se venceu, sorteia
+ * o canto do ausente e resolve a rodada. Devolve { aguardarMs } se ainda é cedo.
  */
-async function resolverRodadaBackend(matchId, matchData, minhaEscolha, escolhaOutro, meuRole) {
-  // Re-read para evitar race condition
-  const freshDoc = await db.collection('penaltis').doc(matchId).get();
-  const match = freshDoc.data();
+exports.forcarRodadaPenaltiV2 = functions.https.onCall(async (data, context) => {
+  if (!context.auth) throw penaltiErro('unauthenticated', 'Faça login');
+  const uid = context.auth.uid;
+  data = data || {};
+  const refs = penaltiRefs(data.matchId);
+  const matchId = data.matchId;
 
-  const escolhaJ1 = meuRole === 'jogador1' ? minhaEscolha : escolhaOutro;
-  const escolhaJ2 = meuRole === 'jogador2' ? minhaEscolha : escolhaOutro;
+  return db.runTransaction(async (tx) => {
+    const matchDoc = await tx.get(refs.matchRef);
+    if (!matchDoc.exists) throw penaltiErro('not-found', 'Partida não encontrada');
+    const match = matchDoc.data();
+    if (match.status !== 'em_andamento') return { resolvido: false, encerrada: true };
 
-  // Determinar cobrador da rodada (alternância: rodada 1=j1, 2=j2, 3=j1...)
-  const rodadaNum = match.rodadaAtual || 1;
-  const cobrador = (rodadaNum % 2 === 1) ? 'jogador1' : 'jogador2';
-  const goleiro = cobrador === 'jogador1' ? 'jogador2' : 'jogador1';
+    const myRole = penaltiRole(match, uid);
+    const outroRole = myRole === 'jogador1' ? 'jogador2' : 'jogador1';
+    const rodada = match.rodadaAtual || 1;
 
-  const chute = cobrador === 'jogador1' ? escolhaJ1 : escolhaJ2;
-  const defesa = goleiro === 'jogador1' ? escolhaJ1 : escolhaJ2;
-  const gol = chute !== defesa;
+    const segDoc = await tx.get(refs.segRef);
+    const esc = penaltiEscolhasDaRodada(segDoc, rodada);
+    if (!esc[myRole]) throw penaltiErro('failed-precondition', 'Escolha o seu canto primeiro');
 
-  // Atualizar placar
-  const rodadas = [...(match.rodadas || [])];
-  const placar = { ...(match.placar || { jogador1: 0, jogador2: 0 }) };
+    const inicio = penaltiMillis(match.rodadaInicioEm) || penaltiMillis(match.iniciadoEm) || penaltiMillis(match.criadoEm);
+    const prazoSeg = rodada === 1 ? CONFIG_PENALTI.prazoPrimeiraRodadaSeg : CONFIG_PENALTI.prazoRodadaSeg;
+    const falta = inicio + prazoSeg * 1000 - Date.now();
+    if (falta > 0) return { resolvido: false, aguardarMs: falta };
 
-  rodadas.push({ rodada: rodadaNum, cobrador, goleiro, chute, defesa, gol });
-  if (gol) placar[cobrador]++;
-
-  // Verificar se o jogo acabou
-  let status = 'em_andamento';
-  let vencedor = null;
-
-  const rodadasFeitas = rodadas.length;
-  const metade = CONFIG_PENALTI.rodadasNormais / 2; // 5
-
-  // Lógica de finalização antecipada e normal
-  if (rodadasFeitas >= CONFIG_PENALTI.rodadasNormais) {
-    // 10 rodadas feitas — verificar resultado
-    if (placar.jogador1 !== placar.jogador2) {
-      status = 'finalizado';
-      vencedor = placar.jogador1 > placar.jogador2 ? match.jogador1.uid : match.jogador2.uid;
-    }
-    // Empate após 10 → morte súbita (continua)
-  } else if (rodadasFeitas >= metade * 2 - 2) {
-    // Verificar se alguém já não pode mais alcançar (antecipação)
-    const j1Cobrou = rodadas.filter(r => r.cobrador === 'jogador1').length;
-    const j2Cobrou = rodadas.filter(r => r.cobrador === 'jogador2').length;
-    const j1Restam = metade - j1Cobrou;
-    const j2Restam = metade - j2Cobrou;
-
-    if (placar.jogador1 > placar.jogador2 + j2Restam) {
-      status = 'finalizado';
-      vencedor = match.jogador1.uid;
-    } else if (placar.jogador2 > placar.jogador1 + j1Restam) {
-      status = 'finalizado';
-      vencedor = match.jogador2.uid;
-    }
-  }
-
-  // Morte súbita: após 10 rodadas, empate → pares de rodadas até desempatar
-  if (rodadasFeitas > CONFIG_PENALTI.rodadasNormais && rodadasFeitas % 2 === 0) {
-    if (placar.jogador1 !== placar.jogador2) {
-      status = 'finalizado';
-      vencedor = placar.jogador1 > placar.jogador2 ? match.jogador1.uid : match.jogador2.uid;
-    }
-  }
-
-  // Montar update
-  const update = {
-    rodadas,
-    placar,
-    rodadaAtual: rodadas.length + 1,
-    escolhaJogador1: null,
-    escolhaJogador2: null
-  };
-
-  if (status === 'finalizado') {
-    update.status = 'finalizado';
-    update.vencedor = vencedor;
-    update.stats = computeStatsBackend(rodadas);
-
-    // Distribuir prêmio
-    if (vencedor && match.tipo !== 'treino') {
-      const premio = match.premioSistema || CONFIG_PENALTI.premioSistema;
-      const vencedorDoc = await db.collection('usuarios').doc(vencedor).get();
-      const saldoAnterior = (vencedorDoc.data()?.creditos) || 0;
-
-      const batch = db.batch();
-
-      // Creditar vencedor
-      batch.update(db.collection('usuarios').doc(vencedor), {
-        creditos: admin.firestore.FieldValue.increment(premio),
-        'stats.totalPvpVitorias': admin.firestore.FieldValue.increment(1)
-      });
-
-      // Stats para ambos
-      batch.update(db.collection('usuarios').doc(match.jogador1.uid), {
-        'stats.totalPvpJogados': admin.firestore.FieldValue.increment(1)
-      });
-      if (match.jogador2.uid && !match.jogador2.uid.startsWith('bot_')) {
-        batch.update(db.collection('usuarios').doc(match.jogador2.uid), {
-          'stats.totalPvpJogados': admin.firestore.FieldValue.increment(1)
-        });
-      }
-
-      batch.update(db.collection('penaltis').doc(matchId), update);
-
-      logAtividadeBatch(batch, vencedor, 'penalti_vitoria', premio, saldoAnterior,
-        `Pênaltis: vitória! (+${premio} créditos)`, { matchId, placar });
-
-      // Notificar perdedor
-      const perdedorUid = vencedor === match.jogador1.uid ? match.jogador2.uid : match.jogador1.uid;
-      if (perdedorUid && !perdedorUid.startsWith('bot_')) {
-        const nomeVencedor = vencedor === match.jogador1.uid ? match.jogador1.nome : match.jogador2.nome;
-        const notifRef = db.collection('notificacoes').doc();
-        batch.set(notifRef, {
-          para: perdedorUid,
-          tipo: 'penalti_resultado',
-          titulo: '⚽ Resultado Pênaltis',
-          mensagem: `Perdeu para ${nomeVencedor} (${placar.jogador1}×${placar.jogador2}). Taxa: -${match.valorAposta || 2} créditos`,
-          lida: false,
-          data: admin.firestore.FieldValue.serverTimestamp()
-        });
-      }
-
-      await batch.commit();
-      console.log(`🏆 Pênalti finalizado: ${matchId}, vencedor: ${vencedor}, prêmio: ${premio}`);
-    } else if (match.tipo === 'treino') {
-      // Treino: só dar XP
-      await db.collection('usuarios').doc(match.jogador1.uid).update({
-        xp: admin.firestore.FieldValue.increment(CONFIG_PENALTI.xpTreino)
-      });
-      await db.collection('penaltis').doc(matchId).update(update);
-      console.log(`🤖 Treino finalizado: ${matchId}, +${CONFIG_PENALTI.xpTreino} XP`);
-    } else {
-      await db.collection('penaltis').doc(matchId).update(update);
-    }
-  } else {
-    // Rodada resolvida mas jogo continua
-    await db.collection('penaltis').doc(matchId).update(update);
-  }
-
-  return {
-    rodada: rodadaNum,
-    cobrador,
-    chute,
-    defesa,
-    gol,
-    placar,
-    status,
-    vencedor
-  };
-}
+    if (!esc[outroRole]) esc[outroRole] = penaltiZonaAleatoria();
+    const resultado = await penaltiResolver(tx, refs, matchId, match, esc, outroRole);
+    return { resolvido: true, resultado };
+  });
+});
 
 /**
- * TIMEOUT/W.O. PÊNALTI V2 — Finalizar por inatividade ou abandono
+ * TIMEOUT / ABANDONO PÊNALTI V2
  * Recebe: { matchId, motivo: 'timeout' | 'abandono' }
+ *  • abandono: quem chama perde; o adversário recebe o prêmio.
+ *  • timeout: só vale depois de 10 min de partida (conferido aqui). Quem está
+ *    na frente vence; empate devolve a taxa aos dois.
  */
 exports.finalizarPenaltiTimeoutV2 = functions.https.onCall(async (data, context) => {
-  if (!context.auth) throw new functions.https.HttpsError('unauthenticated', 'Faça login');
+  if (!context.auth) throw penaltiErro('unauthenticated', 'Faça login');
   const uid = context.auth.uid;
-  const { matchId, motivo } = data;
+  data = data || {};
+  const refs = penaltiRefs(data.matchId);
+  const matchId = data.matchId;
+  const motivo = data.motivo === 'abandono' ? 'abandono' : 'timeout';
 
-  const matchDoc = await db.collection('penaltis').doc(matchId).get();
-  if (!matchDoc.exists) throw new functions.https.HttpsError('not-found', 'Partida não encontrada');
-  const match = matchDoc.data();
-
-  if (match.status !== 'em_andamento') {
-    throw new functions.https.HttpsError('failed-precondition', 'Partida não está em andamento');
-  }
-
-  // Verificar que o chamador está na partida
-  const isJ1 = match.jogador1.uid === uid;
-  const isJ2 = match.jogador2?.uid === uid;
-  if (!isJ1 && !isJ2) {
-    throw new functions.https.HttpsError('permission-denied', 'Você não está nesta partida');
-  }
-
-  const premio = match.premioSistema || CONFIG_PENALTI.premioSistema;
-  const placar = match.placar || { jogador1: 0, jogador2: 0 };
-
-  // Determinar vencedor por timeout
-  let vencedorUid = null;
-  if (placar.jogador1 !== placar.jogador2) {
-    vencedorUid = placar.jogador1 > placar.jogador2 ? match.jogador1.uid : match.jogador2.uid;
-  }
-  // Se empate exato no timeout → empate (reembolso)
-  const isEmpate = !vencedorUid;
-
-  const batch = db.batch();
-
-  if (isEmpate) {
-    // Reembolso para quem chamou o timeout
-    const reembolso = match.valorAposta || CONFIG_PENALTI.taxaEntrada;
-    batch.update(db.collection('usuarios').doc(uid), {
-      creditos: admin.firestore.FieldValue.increment(reembolso)
-    });
-    batch.update(db.collection('penaltis').doc(matchId), {
-      status: 'finalizado',
-      vencedor: 'empate_timeout',
-      // O outro jogador resgata via creditoPendente
-      creditoPendente: { uid: (isJ1 ? match.jogador2.uid : match.jogador1.uid), valor: reembolso, tipo: 'reembolso' }
-    });
-    logAtividadeBatch(batch, uid, 'reembolso_penalti', reembolso, null,
-      'Pênaltis: empate por tempo (reembolso)', { matchId });
-  } else {
-    // Vencedor por timeout
-    batch.update(db.collection('usuarios').doc(vencedorUid), {
-      creditos: admin.firestore.FieldValue.increment(premio)
-    });
-    batch.update(db.collection('penaltis').doc(matchId), {
-      status: 'finalizado',
-      vencedor: vencedorUid,
-      timeout: true
-    });
-    logAtividadeBatch(batch, vencedorUid, 'penalti_vitoria', premio, null,
-      `Pênaltis: prêmio Yellup por ${motivo} (+${premio})`, { matchId });
-
-    // Se o vencedor não é quem chamou, creditoPendente
-    if (vencedorUid !== uid) {
-      batch.update(db.collection('penaltis').doc(matchId), {
-        creditoPendente: { uid: vencedorUid, valor: premio, tipo: 'vitoria' }
-      });
+  return db.runTransaction(async (tx) => {
+    const matchDoc = await tx.get(refs.matchRef);
+    if (!matchDoc.exists) throw penaltiErro('not-found', 'Partida não encontrada');
+    const match = matchDoc.data();
+    if (match.status !== 'em_andamento') {
+      return { success: true, jaEncerrada: true, vencedor: match.vencedor || null };
     }
-  }
+    const myRole = penaltiRole(match, uid);
+    const outroRole = myRole === 'jogador1' ? 'jogador2' : 'jogador1';
+    const premio = match.premioSistema || CONFIG_PENALTI.premioSistema;
+    const nomeDe = (role) => (match[role] && match[role].nome) || 'Jogador';
 
-  await batch.commit();
-  console.log(`⏱️ Pênalti timeout: ${matchId}, motivo: ${motivo}, vencedor: ${vencedorUid || 'empate'}`);
+    if (match.tipo === 'treino') {
+      await penaltiEncerrar(tx, refs.matchRef, matchId, match, {}, { empate: true });
+      return { success: true, vencedor: null, empate: true };
+    }
 
-  return { success: true, vencedor: vencedorUid, empate: isEmpate };
+    if (motivo === 'abandono') {
+      const vencedorUid = match[outroRole].uid;
+      await penaltiEncerrar(tx, refs.matchRef, matchId, match, {}, {
+        vencedorUid,
+        extras: { abandonou: uid, motivoFim: 'abandono' },
+        descLog: `Pênaltis: vitória por W.O. (+${premio})`,
+        notificar: {
+          para: vencedorUid,
+          titulo: '🏆 Vitória por W.O.!',
+          mensagem: `${nomeDe(myRole)} abandonou! Prêmio Yellup: ${premio} créditos.`
+        }
+      });
+      return { success: true, vencedor: vencedorUid, empate: false };
+    }
+
+    // timeout
+    const inicio = penaltiMillis(match.iniciadoEm) || penaltiMillis(match.criadoEm);
+    const falta = inicio + CONFIG_PENALTI.timeoutMinutos * 60 * 1000 - Date.now();
+    if (falta > 0) {
+      throw penaltiErro('failed-precondition', 'A partida ainda está dentro do tempo');
+    }
+    const placar = match.placar || { jogador1: 0, jogador2: 0 };
+    const p1 = placar.jogador1 || 0, p2 = placar.jogador2 || 0;
+    if (p1 === p2) {
+      await penaltiEncerrar(tx, refs.matchRef, matchId, match, {}, {
+        empate: true, extras: { timeout: true, motivoFim: 'timeout' }
+      });
+      return { success: true, vencedor: null, empate: true };
+    }
+    const vencedorUid = p1 > p2 ? match.jogador1.uid : match.jogador2.uid;
+    await penaltiEncerrar(tx, refs.matchRef, matchId, match, {}, {
+      vencedorUid,
+      extras: { timeout: true, motivoFim: 'timeout' },
+      descLog: `Pênaltis: prêmio Yellup por tempo (+${premio})`
+    });
+    return { success: true, vencedor: vencedorUid, empate: false };
+  });
 });
 
 /**
- * RESGATAR PRÊMIO PÊNALTI V2 — Para créditos pendentes
+ * RESGATAR PRÊMIO PÊNALTI V2 — só para partidas antigas que ficaram com creditoPendente.
+ * (As partidas novas pagam direto, sem pendência.)
  * Recebe: { matchId }
  */
 exports.resgatarPremioPenaltiV2 = functions.https.onCall(async (data, context) => {
-  if (!context.auth) throw new functions.https.HttpsError('unauthenticated', 'Faça login');
+  if (!context.auth) throw penaltiErro('unauthenticated', 'Faça login');
   const uid = context.auth.uid;
-  const { matchId } = data;
+  data = data || {};
+  const { matchRef } = penaltiRefs(data.matchId);
+  const matchId = data.matchId;
+  const userRef = db.collection('usuarios').doc(uid);
 
-  const matchDoc = await db.collection('penaltis').doc(matchId).get();
-  if (!matchDoc.exists) throw new functions.https.HttpsError('not-found', 'Partida não encontrada');
-  const match = matchDoc.data();
+  return db.runTransaction(async (tx) => {
+    const matchDoc = await tx.get(matchRef);
+    if (!matchDoc.exists) throw penaltiErro('not-found', 'Partida não encontrada');
+    const match = matchDoc.data();
+    const pendente = match.creditoPendente;
+    if (match.status !== 'finalizado' || !pendente || pendente.uid !== uid) {
+      throw penaltiErro('failed-precondition', 'Sem créditos pendentes para resgatar');
+    }
+    // O valor nunca passa do prêmio/taxa da própria partida
+    const teto = Math.max(match.premioSistema || CONFIG_PENALTI.premioSistema,
+                          match.valorAposta || CONFIG_PENALTI.taxaEntrada);
+    const valor = Math.max(0, Math.min(Number(pendente.valor) || 0, teto));
 
-  if (!match.creditoPendente || match.creditoPendente.uid !== uid) {
-    throw new functions.https.HttpsError('failed-precondition', 'Sem créditos pendentes para resgatar');
-  }
+    const userDoc = await tx.get(userRef);
+    const saldoAnterior = userDoc.exists ? (userDoc.data().creditos || 0) : 0;
 
-  const pendente = match.creditoPendente;
-  const userDoc = await db.collection('usuarios').doc(uid).get();
-  const saldoAnterior = (userDoc.data()?.creditos) || 0;
+    tx.update(userRef, { creditos: admin.firestore.FieldValue.increment(valor) });
+    tx.update(matchRef, { creditoPendente: admin.firestore.FieldValue.delete() });
 
-  const batch = db.batch();
-
-  batch.update(db.collection('usuarios').doc(uid), {
-    creditos: admin.firestore.FieldValue.increment(pendente.valor)
+    const desc = pendente.tipo === 'wo' ? `Pênaltis: vitória por W.O. (+${valor})`
+               : pendente.tipo === 'reembolso' ? 'Pênaltis: empate por tempo (reembolso)'
+               : `Pênaltis: vitória! (+${valor} créditos)`;
+    penaltiLog(tx, uid, 'penalti_resgate', valor, saldoAnterior, desc, { matchId });
+    return { success: true, valor, creditosRestantes: saldoAnterior + valor };
   });
-
-  batch.update(db.collection('penaltis').doc(matchId), {
-    creditoPendente: admin.firestore.FieldValue.delete()
-  });
-
-  const desc = pendente.tipo === 'wo' ? `Pênaltis: vitória por W.O. (+${pendente.valor})`
-             : pendente.tipo === 'reembolso' ? `Pênaltis: empate por tempo (reembolso)`
-             : `Pênaltis: vitória! (+${pendente.valor} créditos)`;
-
-  logAtividadeBatch(batch, uid, 'penalti_resgate', pendente.valor, saldoAnterior, desc, { matchId });
-
-  await batch.commit();
-  console.log(`💰 Prêmio resgatado: ${matchId}, ${pendente.valor} cr para ${uid}`);
-
-  return { success: true, valor: pendente.valor, creditosRestantes: saldoAnterior + pendente.valor };
 });
 
 /**
- * BOT RESPONDER V2 — Escolha do bot no modo treino
- * Recebe: { matchId, isCobrador: boolean }
+ * BOT RESPONDER V2 — desativada. O bot agora escolhe dentro de cobrarPenaltiV2,
+ * no servidor. Mantida só para o deploy não pedir a exclusão da função.
  */
-exports.botResponderPenaltiV2 = functions.https.onCall(async (data, context) => {
-  if (!context.auth) throw new functions.https.HttpsError('unauthenticated', 'Faça login');
-  const { matchId, isCobrador } = data;
-
-  const matchDoc = await db.collection('penaltis').doc(matchId).get();
-  if (!matchDoc.exists) throw new functions.https.HttpsError('not-found', 'Partida não encontrada');
-  const match = matchDoc.data();
-
-  if (match.tipo !== 'treino') {
-    throw new functions.https.HttpsError('permission-denied', 'Só funciona em treino');
-  }
-
-  // Bot escolhe aleatoriamente com pesos
-  const cantos = ['AE', 'AC', 'AD', 'BE', 'BC', 'BD'];
-  let weights;
-  if (isCobrador) {
-    weights = { AE: 18, AC: 12, AD: 18, BE: 22, BC: 8, BD: 22 };
-  } else {
-    weights = { AE: 16, AC: 18, AD: 16, BE: 18, BC: 14, BD: 18 };
-  }
-
-  const entries = Object.entries(weights);
-  const totalW = entries.reduce((s, [, w]) => s + w, 0);
-  let rand = Math.random() * totalW;
-  let escolha = 'BC';
-  for (const [canto, peso] of entries) {
-    rand -= peso;
-    if (rand <= 0) { escolha = canto; break; }
-  }
-
-  // Determinar qual role é o bot
-  const botRole = match.jogador2.uid.startsWith('bot_') ? 'jogador2' : 'jogador1';
-  const campo = 'escolha' + botRole.charAt(0).toUpperCase() + botRole.slice(1);
-
-  await db.collection('penaltis').doc(matchId).update({ [campo]: escolha });
-
-  return { escolha };
+exports.botResponderPenaltiV2 = functions.https.onCall(async () => {
+  return { desativada: true };
 });
 
 /**
